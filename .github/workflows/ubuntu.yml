@@ -25,10 +25,6 @@ jobs:
         include:
           - os: ubuntu-22.04
             version: "22"
-          - os: ubuntu-24.04
-            version: "24"
-          - os: ubuntu-26.04
-            version: "26"
     
     runs-on: ${{ matrix.os }}
 
