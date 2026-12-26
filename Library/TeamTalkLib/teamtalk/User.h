@@ -1,0 +1,102 @@
+/*
+ * Copyright (c) 2005-2018, BearWare.dk
+ * 
+ * Contact Information:
+ *
+ * Bjoern D. Rasmussen
+ * Kirketoften 5
+ * DK-8260 Viby J
+ * Denmark
+ * Email: contact@bearware.dk
+ * Phone: +45 20 20 54 59
+ * Web: http://www.bearware.dk
+ *
+ * This source code is part of the TeamTalk SDK owned by
+ * BearWare.dk. Use of this file, or its compiled unit, requires a
+ * TeamTalk SDK License Key issued by BearWare.dk.
+ *
+ * The TeamTalk SDK License Agreement along with its Terms and
+ * Conditions are outlined in the file License.txt included with the
+ * TeamTalk SDK distribution.
+ *
+ */
+
+#if !defined(USER_H)
+#define USER_H
+
+#include "Common.h"
+#include "PacketLayout.h"
+
+#include <ace/Basic_Types.h>
+
+#include <map>
+
+namespace teamtalk {
+
+    using messages_t = std::map< int, TextMessage >;
+
+    class User
+    {
+    public:
+        User(int userid);
+        virtual ~User();
+
+        int GetUserID() const { return m_userid; }
+
+        void SetNickname(const tstring& name){m_nickname = name;}
+        const tstring& GetNickname() const {return m_nickname;}
+
+        virtual const tstring& GetUsername() const = 0;
+        virtual UserTypes GetUserType() const = 0;
+        virtual int GetUserData() const = 0;
+
+        void SetIpAddress(const tstring& ipaddr){ m_ipaddr = ipaddr; }
+        const tstring& GetIpAddress() const { return m_ipaddr; }
+
+        void SetStatusMode(int nStatusMode){m_statusmode = nStatusMode;}
+        int GetStatusMode() const { return m_statusmode; }
+
+        void SetStatusMessage(const tstring& msg){ m_statusmsg = msg; }
+        tstring GetStatusMessage() const { return m_statusmsg; }
+
+        void SetClientVersion(const tstring& version){m_version = version;}
+        tstring GetClientVersion() const {return m_version;}
+
+        void SetPacketProtocol(int protocol){ m_packet_protocol = protocol; }
+        int GetPacketProtocol() const { return m_packet_protocol; }
+
+        void UpdateLastTimeStamp(uint32_t tm);
+        void UpdateLastTimeStamp(PacketKind packet_kind, uint32_t tm);
+        void UpdateLastTimeStamp(const FieldPacket& pkt);
+
+        uint32_t GetLastTimeStamp(bool* is_set = nullptr) const;
+        uint32_t GetLastTimeStamp(const FieldPacket& pkt, bool* is_set = nullptr) const;
+        uint32_t GetLastTimeStamp(PacketKind packet_kind, bool* is_set = nullptr) const;
+        // MAX_PAYLOAD_DATA_SIZE
+        void SetMaxDataChunkSize(int size) { m_mtu_data_size = size; }
+        int GetMaxDataChunkSize() const { return m_mtu_data_size; }
+        // MAX_PACKET_PAYLOAD_SIZE = MAX_PAYLOAD_DATA_SIZE + FIELDHEADER_PAYLOAD
+        void SetMaxPayloadSize(int size) { m_mtu_max_payload_size = size; }
+        int GetMaxPayloadSize() const { return m_mtu_max_payload_size; }
+
+        void SetClientName(const tstring& name) { m_clientname = name; }
+        tstring GetClientName() const { return m_clientname; }
+
+    private:
+        int m_userid = 0;
+        int m_packet_protocol = 0;
+        tstring m_ipaddr;
+        int m_statusmode = 0;
+        tstring m_statusmsg;
+        bool m_tm_ok = false;
+        uint32_t m_timestamp = 0;
+        int m_mtu_data_size = MAX_PAYLOAD_DATA_SIZE, m_mtu_max_payload_size = MAX_PACKET_PAYLOAD_SIZE;
+        using packet_timestamps_t = std::map<PacketKind, uint32_t>;
+        packet_timestamps_t m_pkt_timestamps;
+    protected:
+        tstring m_nickname;
+        tstring m_version;
+        tstring m_clientname;
+    };
+} // namespace teamtalk
+#endif

@@ -1,0 +1,1846 @@
+/*
+ * Copyright (c) 2005-2018, BearWare.dk
+ *
+ * Contact Information:
+ *
+ * Bjoern D. Rasmussen
+ * Kirketoften 5
+ * DK-8260 Viby J
+ * Denmark
+ * Email: contact@bearware.dk
+ * Phone: +45 20 20 54 59
+ * Web: http://www.bearware.dk
+ *
+ * This source code is part of the TeamTalk SDK owned by
+ * BearWare.dk. Use of this file, or its compiled unit, requires a
+ * TeamTalk SDK License Key issued by BearWare.dk.
+ *
+ * The TeamTalk SDK License Agreement along with its Terms and
+ * Conditions are outlined in the file License.txt included with the
+ * TeamTalk SDK distribution.
+ *
+ */
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "CatchUtil.h"
+#include "TTUnitTest.h"
+#include "avstream/MediaStreamer.h"
+#include "avstream/VideoCapture.h"
+#include "bin/ttsrv/ServerUtil.h"
+#include "codec/MediaUtil.h"
+#include "codec/SpeexEncoder.h"
+#include "codec/WaveFile.h"
+#include "myace/MyACE.h"
+#include "myace/MyINet.h"
+#include "mystd/MyStd.h"
+#include "settings/Settings.h"
+#include "teamtalk/Commands.h"
+#include "teamtalk/Common.h"
+#include "teamtalk/PacketLayout.h"
+#include "teamtalk/StreamHandler.h"
+#include "teamtalk/client/AudioMuxer.h"
+#include "teamtalk/client/Client.h"
+#include "teamtalk/client/ClientNodeBase.h"
+
+#if defined(ENABLE_OGG)
+#include "codec/OggFileIO.h"
+#endif
+
+#if defined(ENABLE_OPUS)
+#include "avstream/OpusFileStreamer.h"
+#include "codec/OpusDecoder.h"
+#endif
+
+#if defined(ENABLE_FFMPEG)
+#include "avstream/FFmpegStreamer.h"
+#endif
+
+#if defined(ENABLE_PORTAUDIO)
+#include "avstream/PortAudioWrapper.h"
+#endif
+
+#include <ace/ACE.h>
+#include <ace/Addr.h>
+#include <ace/Connector.h>
+#include <ace/Date_Time.h>
+#include <ace/FILE_Addr.h>
+#include <ace/FILE_Connector.h>
+#include <ace/FILE_IO.h>
+#include <ace/Reactor.h>
+#include <ace/SSL/SSL_Context.h>
+#include <ace/Select_Reactor.h>
+#include <ace/Synch_Options.h>
+#include <ace/Timer_Heap.h>
+
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <future>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers)
+
+#if defined(WIN32)
+
+#include <MMDeviceApi.h>
+#include <Mmsystem.h>
+#include <ace/Init_ACE.h>
+#include <atlbase.h>
+#include <cassert>
+#include <mfapi.h>
+#include <propsys.h>
+
+static class WinInit
+{
+public:
+    WinInit()
+    {
+        int ret = ACE::init();
+        assert(ret >= 0);
+#if defined(ENABLE_MEDIAFOUNDATION)
+        HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        assert(SUCCEEDED(hr));
+#endif
+    }
+    ~WinInit()
+    {
+        int ret = ACE::fini();
+        assert(ret >= 0);
+    }
+} wininit;
+#endif
+
+static std::vector<char> FlattenPacket(const teamtalk::FieldPacket& packet,
+                                       std::vector<size_t>& offsets)
+{
+    int buffers = 0;
+    const iovec* packet_buffers = packet.GetPacket(buffers);
+    std::vector<char> result;
+    offsets.clear();
+    for(int i = 0; i < buffers; ++i)
+    {
+        offsets.push_back(result.size());
+        const auto* begin = static_cast<const char*>(packet_buffers[i].iov_base);
+        result.insert(result.end(), begin, begin + packet_buffers[i].iov_len);
+    }
+    return result;
+}
+
+TEST_CASE("Reject malformed 12-bit packet arrays", "[packet]")
+{
+    using namespace teamtalk;
+
+    SECTION("one-byte remainder in encoded audio frame sizes")
+    {
+        const std::array<char, 1> audio = {0};
+        AudioPacket packet(PACKET_KIND_VOICE, 1, 2, 3, 4, audio.data(),
+                           audio.size(), std::vector<uint16_t>{1});
+        std::vector<size_t> offsets;
+        auto bytes = FlattenPacket(packet, offsets);
+        auto* fields = reinterpret_cast<uint8_t*>(bytes.data()) +
+                       TT_CHANNEL_HEADER_SIZE;
+        auto* frame_sizes = FINDFIELD_TYPE(
+            fields, AudioPacket::FIELDTYPE_ENCFRAMESIZES,
+            bytes.size() - TT_CHANNEL_HEADER_SIZE);
+        REQUIRE(frame_sizes != nullptr);
+
+        const auto field_offset = static_cast<size_t>(
+            frame_sizes - reinterpret_cast<uint8_t*>(bytes.data()));
+        WRITEFIELD_TYPE(frame_sizes, AudioPacket::FIELDTYPE_ENCFRAMESIZES, 1);
+        bytes.resize(field_offset + FIELDVALUE_PREFIX + 1);
+
+        AudioPacket malformed(bytes.data(), static_cast<uint16_t>(bytes.size()));
+        CHECK(malformed.GetEncodedFrameSizes().empty());
+    }
+
+    SECTION("declared block size exceeds block data")
+    {
+        const std::array<char, 2> block_data = {1, 2};
+        map_block_t input_blocks = {
+            {7, DesktopBlock{.block_data=block_data.data(), .block_size=static_cast<uint16_t>(block_data.size())}}
+        };
+        DesktopPacket packet(1, 2, 3, 51, 20, 0, 0, 1, input_blocks,
+                             block_frags_t{}, mmap_dup_blocks_t{});
+        std::vector<size_t> offsets;
+        auto bytes = FlattenPacket(packet, offsets);
+        REQUIRE(offsets.size() >= 3);
+
+        auto* block_info = reinterpret_cast<uint8_t*>(bytes.data()) + offsets[2];
+        REQUIRE(READFIELD_SIZE(block_info) == 3);
+        SET2_UINT12_PTR(READFIELD_DATAPTR(block_info), 7, 3);
+
+        DesktopPacket malformed(bytes.data(), static_cast<uint16_t>(bytes.size()));
+        map_block_t output_blocks;
+        CHECK_FALSE(malformed.GetBlocks(output_blocks));
+        CHECK(output_blocks.empty());
+    }
+}
+      
+TEST_CASE("Reject incomplete desktop packet ranges", "[packet]")
+{
+    using namespace teamtalk;
+
+    SECTION("duplicate block range missing its high value")
+    {
+        mmap_dup_blocks_t input_ranges;
+        input_ranges.emplace(4, std::set<uint16_t>{5, 6});
+        DesktopPacket packet(1, 2, 3, 51, 20, 0, 0, 1, map_block_t{},
+                             block_frags_t{}, input_ranges);
+        std::vector<size_t> offsets;
+        auto bytes = FlattenPacket(packet, offsets);
+        REQUIRE(offsets.size() >= 3);
+
+        auto* range_field = reinterpret_cast<uint8_t*>(bytes.data()) +
+                            offsets.back();
+        const auto range_type = READFIELD_TYPE(range_field);
+        REQUIRE(READFIELD_SIZE(range_field) == 5);
+        WRITEFIELD_TYPE(range_field, range_type, 3);
+        bytes.resize(offsets.back() + FIELDVALUE_PREFIX + 3);
+
+        DesktopPacket malformed(bytes.data(), static_cast<uint16_t>(bytes.size()));
+        map_dup_blocks_t output_ranges;
+        CHECK_FALSE(malformed.GetDuplicateBlocks(output_ranges));
+        CHECK(output_ranges.empty());
+    }
+
+    SECTION("acknowledgement range missing its high value")
+    {
+        DesktopAckPacket packet(1, 2, 3, 4, 5, std::set<uint16_t>{},
+                                packet_range_t{{6, 7}});
+        std::vector<size_t> offsets;
+        auto bytes = FlattenPacket(packet, offsets);
+        REQUIRE(offsets.size() >= 3);
+
+        auto* range_field = reinterpret_cast<uint8_t*>(bytes.data()) +
+                            offsets.back();
+        const auto range_type = READFIELD_TYPE(range_field);
+        REQUIRE(READFIELD_SIZE(range_field) == 4);
+        WRITEFIELD_TYPE(range_field, range_type, 2);
+        bytes.resize(offsets.back() + FIELDVALUE_PREFIX + 2);
+
+        DesktopAckPacket malformed(bytes.data(), static_cast<uint16_t>(bytes.size()));
+        std::set<uint16_t> packets;
+        CHECK_FALSE(malformed.GetPacketsAcked(packets));
+        CHECK(packets.empty());
+    }
+}
+
+#if defined(ENABLE_OGG) && defined(ENABLE_SPEEX)
+TEST_CASE( "Ogg Write", "" )
+{
+    if (GITHUBSKIP)
+    {
+        std::cout << "Skipping \"Ogg Write\"... Weird file permission on Windows GitHub" << std::endl;
+        return;
+    }
+    SpeexEncFile spxfile;
+    REQUIRE( spxfile.Open(TTEXT("/foo.spx"), 1, DEFAULT_SPEEX_COMPLEXITY, 7, 32000, 48000, false) == false);
+}
+#endif
+
+TEST_CASE( "AudioMuxerRawSameStreamTypeSameAudioFormat" )
+{
+    media::AudioInputFormat const inputfmt(media::AudioFormat(12000, 1), static_cast<int>(12000 * .01));
+    const int TOTALSAMPLES = inputfmt.GetTotalSamples();
+    const int FRAMESIZE = inputfmt.samples;
+    const auto FMT = inputfmt.fmt;
+    const int FRAMEBYTES = inputfmt.GetBytes();
+
+    msg_queue_t mixed_frames;
+    mixed_frames.high_water_mark(1024 * 1024);
+    mixed_frames.low_water_mark(1024 * 1024);
+
+    AudioMuxer muxer(teamtalk::STREAMTYPE_VOICE);
+    int const muxinterval_msec = inputfmt.GetDurationMSec() * 5;
+    muxer.SetMuxInterval(muxinterval_msec);
+    auto mixedfunc = [&] (teamtalk::StreamTypes  /*sts*/, const media::AudioFrame& frm)
+    {
+        auto *mb = AudioFrameToMsgBlock(frm);
+        REQUIRE(mixed_frames.enqueue(mb) >= 0);
+    };
+
+    REQUIRE(muxer.RegisterMuxCallback(inputfmt, mixedfunc));
+
+    std::vector<int> userids;
+    userids.push_back(10);
+    userids.push_back(20);
+    userids.push_back(30);
+    std::vector< std::vector<short> > user_bufs;
+    std::vector<media::AudioFrame> user_frames;
+    user_bufs.reserve(userids.size());
+    for (auto u : userids)
+        user_bufs.emplace_back(inputfmt.GetTotalSamples(), u);
+
+    for (size_t i=0;i<userids.size();++i)
+    {
+        media::AudioFrame frm(FMT, user_bufs[i].data(), inputfmt.samples, userids[i] * 1000);
+        frm.streamid = userids[i];
+        user_frames.push_back(frm);
+    }
+
+    REQUIRE(muxer.QueueUserAudio(user_frames[0].streamid, teamtalk::STREAMTYPE_VOICE, user_frames[0]));
+
+    // test mixing of single stream
+    ACE_Message_Block* mb = nullptr;
+    REQUIRE(mixed_frames.dequeue(mb) >= 0);
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        REQUIRE(std::memcmp(frm_mixed.input_buffer, user_frames[0].input_buffer, FRAMEBYTES) == 0);
+    }
+
+    ACE_Time_Value tm = ToAceTimeValue(std::chrono::system_clock::now()) + ToTimeValue(50);
+    REQUIRE(mixed_frames.dequeue(mb, &tm) < 0);
+
+    user_frames[0].sample_no += FRAMESIZE;
+    REQUIRE(muxer.QueueUserAudio(user_frames[0].streamid, teamtalk::STREAMTYPE_VOICE, user_frames[0]));
+
+    REQUIRE(mixed_frames.dequeue(mb) >= 0);
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        REQUIRE(std::memcmp(frm_mixed.input_buffer, user_frames[0].input_buffer, FRAMEBYTES) == 0);
+    }
+
+    // test mixing of two stream
+    REQUIRE(muxer.QueueUserAudio(user_frames[1].streamid, teamtalk::STREAMTYPE_VOICE, user_frames[1]));
+    user_frames[0].sample_no += FRAMESIZE;
+    REQUIRE(muxer.QueueUserAudio(user_frames[0].streamid, teamtalk::STREAMTYPE_VOICE, user_frames[0]));
+    REQUIRE(mixed_frames.dequeue(mb) >= 0);
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        for (int i=0;i<TOTALSAMPLES;++i)
+            REQUIRE(frm_mixed.input_buffer[i] == userids[0] + userids[1]);
+    }
+
+    user_frames[1].sample_no += FRAMESIZE;
+    REQUIRE(muxer.QueueUserAudio(user_frames[1].streamid, teamtalk::STREAMTYPE_VOICE, user_frames[1]));
+
+    tm = ToAceTimeValue(std::chrono::system_clock::now()) + ToTimeValue(50);
+    REQUIRE(mixed_frames.dequeue(mb, &tm) < 0);
+
+    // terminate stream for #0
+    REQUIRE(muxer.QueueUserAudio(user_frames[0].streamid, teamtalk::STREAMTYPE_VOICE, media::AudioFrame()));
+
+    REQUIRE(mixed_frames.dequeue(mb) >= 0);
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        REQUIRE(std::memcmp(frm_mixed.input_buffer, user_frames[1].input_buffer, FRAMEBYTES) == 0);
+    }
+
+    // terminate stream for #1
+    REQUIRE(muxer.QueueUserAudio(user_frames[1].streamid, teamtalk::STREAMTYPE_VOICE, media::AudioFrame()));
+
+    // expect silent mix
+    REQUIRE(mixed_frames.dequeue(mb) >= 0);
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        for (int i=0;i<TOTALSAMPLES;++i)
+            REQUIRE(frm_mixed.input_buffer[i] == 0);
+    }
+
+    // start new stream for #0
+    user_frames[0].sample_no += FRAMESIZE;
+    REQUIRE(muxer.QueueUserAudio(user_frames[0].streamid, teamtalk::STREAMTYPE_VOICE, user_frames[0]));
+
+    // wait for #0 audio to appear so it blocks further muxing
+    while (mixed_frames.dequeue(mb) >= 0)
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        if (frm_mixed.input_buffer[0] == userids[0])
+            break;
+    }
+
+    // overflow the buffer
+    int const n_flood = 10 * muxinterval_msec / inputfmt.GetDurationMSec();
+    for (int sr=0;sr<n_flood;++sr)
+    {
+        for (size_t i=0;i<userids.size();++i)
+        {
+            user_frames[i].sample_no += FRAMESIZE;
+            REQUIRE(muxer.QueueUserAudio(user_frames[i].streamid, teamtalk::STREAMTYPE_VOICE, user_frames[i]));
+        }
+    }
+
+    // ensure we end up with all streams being mixed
+    int muxsum = 0;
+    for (auto u : userids)
+        muxsum += u;
+
+    while (mixed_frames.dequeue(mb) >= 0)
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        if (frm_mixed.input_buffer[0] == muxsum)
+            break;
+    }
+
+    // wait for audio muxer to report delayer, i.e. drain muxer
+    tm = ToAceTimeValue(std::chrono::system_clock::now()) + ToTimeValue(muxinterval_msec * 3);
+    bool gotmux = false;
+    while (mixed_frames.dequeue(mb, &tm) >= 0)
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        REQUIRE(frm_mixed.input_buffer[0] == muxsum);
+        gotmux = true;
+    }
+    REQUIRE(gotmux);
+
+    // ensure stream can be restarted
+    for (int m=0;m<muxinterval_msec / inputfmt.GetDurationMSec();++m)
+    {
+        for (size_t i=0;i<userids.size();++i)
+        {
+            user_frames[i].sample_no += FRAMESIZE;
+            REQUIRE(muxer.QueueUserAudio(user_frames[i].streamid, teamtalk::STREAMTYPE_VOICE, user_frames[i]));
+        }
+    }
+
+    while (mixed_frames.dequeue(mb) >= 0)
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        if (frm_mixed.input_buffer[0] == muxsum)
+            break;
+    }
+
+    // terminate streams so we end up with silence
+    for (size_t i=0;i<userids.size();++i)
+    {
+        REQUIRE(muxer.QueueUserAudio(user_frames[i].streamid, teamtalk::STREAMTYPE_VOICE, media::AudioFrame()));
+    }
+
+    while (mixed_frames.dequeue(mb) >= 0)
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const frm_mixed(mb);
+        if (frm_mixed.input_buffer[0] == 0)
+            break;
+    }
+}
+
+TEST_CASE("MergeAudioBlocks")
+{
+    media::AudioFormat const fmt(48000, 2);
+    std::vector<short> rawaudio;
+    short v = 1000;
+    rawaudio.reserve(77000*fmt.channels);
+for (size_t i=0;std::cmp_less(i,77000*fmt.channels);++i)
+        rawaudio.push_back(v++);
+
+    std::vector<ACE_Message_Block*> mbs;
+    media::AudioFrame frm(fmt, rawaudio.data(), 11000, 7000);
+    mbs.push_back(AudioFrameToMsgBlock(frm));
+    frm = media::AudioFrame(fmt, &rawaudio[11000 * fmt.channels], 22000, 7000 + 11000);
+    mbs.push_back(AudioFrameToMsgBlock(frm));
+    frm = media::AudioFrame(fmt, &rawaudio[(11000 + 22000) * fmt.channels], 44000, 7000 + 11000 + 22000);
+    mbs.push_back(AudioFrameToMsgBlock(frm));
+    auto *mb = AudioFramesMerge(mbs);
+    REQUIRE(mb->size() == mbs[0]->size() + mbs[1]->size() + mbs[2]->size() - sizeof(media::AudioFrame) * 2);
+    MBGuard const g(mb);
+    frm = media::AudioFrame(mb);
+    for (size_t i=0;i<rawaudio.size();++i)
+        REQUIRE(frm.input_buffer[i] == rawaudio[i]);
+    REQUIRE(frm.sample_no == 7000);
+    REQUIRE(fmt == frm.inputfmt);
+
+    for (auto *m : mbs)
+        m->release();
+    mbs.clear();
+
+    mbs.push_back(mb);
+    mb = AudioFramesMerge(mbs);
+    MBGuard const gg(mb);
+    frm = media::AudioFrame(mb);
+    for (size_t i=0;i<rawaudio.size();++i)
+        REQUIRE(frm.input_buffer[i] == rawaudio[i]);
+    REQUIRE(frm.sample_no == 7000);
+    REQUIRE(fmt == frm.inputfmt);
+}
+
+TEST_CASE("BuildAudioFrame")
+{
+    // Build from one big audio frame with remainder
+    media::AudioFormat const fmt(48000, 2);
+    std::vector<short> rawaudio;
+    short v = 1000;
+    rawaudio.reserve(77000*fmt.channels);
+for (size_t i=0;std::cmp_less(i,77000*fmt.channels);++i)
+        rawaudio.push_back(v++);
+
+    std::vector<ACE_Message_Block*> mbs;
+    media::AudioFrame const frm(fmt, rawaudio.data(), 77000, 7000);
+    mbs.push_back(AudioFrameToMsgBlock(frm));
+
+    uint32_t sampleindex = 7000;
+    v = 1000;
+    while (auto *mb = AudioFrameFromList(120, mbs))
+    {
+        MBGuard const g(mb);
+        REQUIRE(mbs.size());
+        media::AudioFrame const newfrm(mb);
+        REQUIRE(newfrm.sample_no == sampleindex);
+        sampleindex += 120;
+        for (int j=0;j<newfrm.input_samples*fmt.channels;++j)
+            REQUIRE(newfrm.input_buffer[j] == v++);
+    }
+    REQUIRE(mbs.size());
+    media::AudioFrame remain(mbs[0]);
+    MBGuard const g(mbs[0]);
+    for (int j=0;j<remain.input_samples*fmt.channels;++j)
+        REQUIRE(remain.input_buffer[j] == v++);
+    REQUIRE(remain.input_samples == 77000 % 120);
+    mbs.clear();
+
+    // Build from one big audio frame without remainder
+    mbs.push_back(AudioFrameToMsgBlock(frm));
+    sampleindex = 7000;
+    v = 1000;
+    std::vector<ACE_Message_Block*> mbs_next;
+    while (auto *mb = AudioFrameFromList(100, mbs))
+    {
+        MBGuard const g(mb);
+        media::AudioFrame const newfrm(mb);
+        REQUIRE(newfrm.sample_no == sampleindex);
+        sampleindex += 100;
+        for (int j=0;j<newfrm.input_samples*fmt.channels;++j)
+            REQUIRE(newfrm.input_buffer[j] == v++);
+
+        // store for next test-case
+        mbs_next.push_back(AudioFrameToMsgBlock(newfrm));
+    }
+    REQUIRE(mbs.empty());
+
+    // Build from many small audio frames
+    mbs = mbs_next;
+    sampleindex = 7000;
+    v = 1000;
+    while (auto *mb = AudioFrameFromList(1554, mbs))
+    {
+        MBGuard const g(mb);
+        REQUIRE(mbs.size());
+        media::AudioFrame const newfrm(mb);
+        REQUIRE(newfrm.sample_no == sampleindex);
+        sampleindex += 1554;
+        for (int j=0;j<newfrm.input_samples*fmt.channels;++j)
+            REQUIRE(newfrm.input_buffer[j] == v++);
+    }
+
+    remain = media::AudioFrame(mbs[0]);
+
+    for (int j=0;j<remain.input_samples*fmt.channels;++j)
+        REQUIRE(remain.input_buffer[j] == v++);
+    int remainsamples = 0;
+    for (auto *m : mbs)
+    {
+        remainsamples += media::AudioFrame(m).input_samples;
+        m->release();
+    }
+    REQUIRE(remainsamples == 77000 % 1554);
+}
+
+TEST_CASE("GenerateToneStereoWaveFile")
+{
+    media::AudioFormat const fmt(32000, 2);
+    std::vector<short> buf(static_cast<size_t>(fmt.samplerate) * fmt.channels);
+    media::AudioFrame frm(fmt, buf.data(), 32000);
+    WavePCMFile wavfile;
+    REQUIRE(wavfile.NewFile(TTEXT("stereo.wav"), fmt));
+    for (int i=0;i<5;++i)
+    {
+        frm.sample_no = GenerateTone(frm, frm.sample_no, 500, 8000, false, true);
+        REQUIRE(wavfile.AppendSamples(frm.input_buffer, frm.input_samples));
+        frm.sample_no = GenerateTone(frm, frm.sample_no, 500, 8000, true, false);
+        REQUIRE(wavfile.AppendSamples(frm.input_buffer, frm.input_samples));
+    }
+    wavfile.Close();
+    REQUIRE(wavfile.OpenFile(TTEXT("stereo.wav"), true));
+    for (int i=0;i<5;++i)
+    {
+        REQUIRE(wavfile.ReadSamples(frm.input_buffer, frm.input_samples) == frm.input_samples);
+        for (int j=0;j<frm.input_samples;j+=2)
+        {
+            if (i % 2 == 0)
+                REQUIRE(frm.input_buffer[j+1] == 0);
+            else
+                REQUIRE(frm.input_buffer[j] == 0);
+        }
+    }
+}
+
+TEST_CASE( "AudioMuxerRawDifferentStreamTypeDifferentAudioFormat" )
+{
+    media::AudioInputFormat const inputfmt(media::AudioFormat(12000, 1), static_cast<int>(12000 * .01));
+    const int TOTALSAMPLES = inputfmt.GetTotalSamples();
+    const int FRAMESIZE = inputfmt.samples;
+    const auto FMT = inputfmt.fmt;
+    const int FRAMEBYTES = inputfmt.GetBytes();
+
+    msg_queue_t mixed_frames;
+    msg_queue_t mixed_ticker;
+    AudioMuxer muxer(teamtalk::STREAMTYPE_VOICE | teamtalk::STREAMTYPE_LOCALMEDIAPLAYBACK_AUDIO | teamtalk::STREAMTYPE_MEDIAFILE_AUDIO);
+    int const muxinterval_msec = inputfmt.GetDurationMSec() * 5;
+    muxer.SetMuxInterval(muxinterval_msec);
+    auto mixedfunc = [&] (teamtalk::StreamTypes  /*sts*/, const media::AudioFrame& frm)
+    {
+        auto *mb = AudioFrameToMsgBlock(frm);
+        REQUIRE(mixed_frames.enqueue(mb) >= 0);
+    };
+
+    auto tickfunc = [&] (teamtalk::StreamTypes  /*sts*/, uint32_t sample_no)
+    {
+        media::AudioFrame tickfrm;
+        tickfrm.sample_no = sample_no;
+        REQUIRE(mixed_ticker.enqueue(AudioFrameToMsgBlock(tickfrm)) >= 0);
+    };
+    muxer.RegisterMuxTick(tickfunc);
+    REQUIRE(muxer.RegisterMuxCallback(inputfmt, mixedfunc));
+
+    std::vector<int> userids;
+    userids.push_back(1);
+    userids.push_back(10);
+    userids.push_back(100);
+    userids.push_back(1000);
+    std::vector<media::AudioFormat> user_fmts;
+    user_fmts.push_back(FMT);
+    user_fmts.emplace_back(48000, 2);
+    user_fmts.emplace_back(32000, 2);
+    user_fmts.push_back(FMT);
+    std::vector< std::vector<short> > user_bufs;
+    std::vector<media::AudioFrame> user_frames;
+    user_bufs.emplace_back(inputfmt.GetTotalSamples(), userids[0]);
+    user_bufs.emplace_back(static_cast<int64_t>((user_fmts[1].channels * user_fmts[1].samplerate) * .01), userids[1]);
+    user_bufs.emplace_back(static_cast<int64_t>((user_fmts[2].channels * user_fmts[2].samplerate) * .015), userids[2]);
+    user_bufs.emplace_back(static_cast<int64_t>((user_fmts[3].channels * user_fmts[3].samplerate) * .005), userids[3]);
+    std::vector<teamtalk::StreamType> user_sts;
+    user_sts.push_back(teamtalk::STREAMTYPE_VOICE);
+    user_sts.push_back(teamtalk::STREAMTYPE_MEDIAFILE_AUDIO);
+    user_sts.push_back(teamtalk::STREAMTYPE_LOCALMEDIAPLAYBACK_AUDIO);
+    user_sts.push_back(teamtalk::STREAMTYPE_VOICE);
+
+    for (size_t i=0;i<userids.size();++i)
+    {
+        media::AudioFrame frm(user_fmts[i], user_bufs[i].data(), static_cast<int>(user_bufs[i].size() / user_fmts[i].channels), static_cast<uint32_t>(user_bufs[i].size() * 1000));
+        frm.streamid = userids[i];
+        user_frames.push_back(frm);
+    }
+
+    REQUIRE(user_frames[0].input_samples != user_frames[3].input_samples);
+
+    // submit audio but not enough to generate a frame
+    REQUIRE(muxer.QueueUserAudio(userids[0], user_sts[0], user_frames[0]));
+    REQUIRE(muxer.QueueUserAudio(userids[1], user_sts[1], user_frames[1]));
+    REQUIRE(muxer.QueueUserAudio(userids[2], user_sts[2], user_frames[2]));
+    REQUIRE(muxer.QueueUserAudio(userids[3], user_sts[3], user_frames[3]));
+    REQUIRE(!muxer.QueueUserAudio(userids[0], teamtalk::STREAMTYPE_DESKTOP, user_frames[0]));
+
+    ACE_Message_Block* mb = nullptr;
+    {
+        mixed_ticker.dequeue(mb);
+        MBGuard const g(mb);
+    }
+
+    REQUIRE(mixed_frames.message_count() == 0);
+
+    // submit to generate full mux frame
+    user_frames[3].sample_no += user_frames[3].input_samples;
+    REQUIRE(muxer.QueueUserAudio(userids[3], user_sts[3], user_frames[3]));
+
+    {
+        REQUIRE(mixed_frames.dequeue(mb) >= 0);
+        MBGuard const g(mb);
+    }
+
+    // test overflow of resampler buffer
+    int n_overflow = static_cast<int>(3 * ((muxinterval_msec / 1000.) / .015));
+    while ((n_overflow--) != 0)
+    {
+        user_frames[2].sample_no += user_frames[2].input_samples;
+        REQUIRE(muxer.QueueUserAudio(userids[2], user_sts[2], user_frames[2]));
+    }
+
+    // not enough audio to generate mux frame
+    {
+        mixed_ticker.dequeue(mb);
+        MBGuard const g(mb);
+    }
+    REQUIRE(mixed_frames.message_count() == 0);
+}
+
+TEST_CASE( "AudioMuxerRawOverflow" )
+{
+    media::AudioInputFormat const inputfmt(media::AudioFormat(48000, 2), static_cast<int>(48000 * .01));
+    const int TOTALSAMPLES = inputfmt.GetTotalSamples();
+    const int FRAMESIZE = inputfmt.samples;
+    const auto FMT = inputfmt.fmt;
+
+    msg_queue_t mixed_frames;
+    msg_queue_t mixed_ticker;
+    auto QSIZE = 1024*1024*10;
+    mixed_frames.high_water_mark(QSIZE);
+    mixed_frames.low_water_mark(QSIZE);
+    mixed_ticker.high_water_mark(QSIZE);
+    mixed_ticker.low_water_mark(QSIZE);
+    AudioMuxer muxer(teamtalk::STREAMTYPE_VOICE);
+    auto mixedfunc = [&] (teamtalk::StreamTypes  /*sts*/, const media::AudioFrame& frm)
+    {
+        auto *mb = AudioFrameToMsgBlock(frm);
+        REQUIRE(mixed_frames.enqueue(mb) >= 0);
+    };
+    auto tickfunc = [&] (teamtalk::StreamTypes  /*sts*/, uint32_t sample_no)
+    {
+        media::AudioFrame tickfrm;
+        tickfrm.sample_no = sample_no;
+        REQUIRE(mixed_ticker.enqueue(AudioFrameToMsgBlock(tickfrm)) >= 0);
+    };
+
+    muxer.RegisterMuxTick(tickfunc);
+    REQUIRE(muxer.RegisterMuxCallback(inputfmt, mixedfunc));
+
+    std::vector<short> buffer(TOTALSAMPLES, static_cast<short>(1));
+    media::AudioFrame frm(FMT, buffer.data(), FRAMESIZE);
+
+    ACE_Message_Block* mb = nullptr;
+    {
+        REQUIRE(mixed_frames.dequeue(mb) >= 0);
+        MBGuard const g(mb);
+    }
+
+    // overflow AudioMuxer's queue
+    short v = 2;
+    while (std::cmp_less(frm.sample_no ,frm.inputfmt.samplerate * 2))
+    {
+        REQUIRE(muxer.QueueUserAudio(16, teamtalk::STREAMTYPE_VOICE, frm));
+        frm.sample_no += FRAMESIZE;
+        for (short & i : buffer)
+            i = v;
+        ++v;
+    }
+
+    REQUIRE(muxer.QueueUserAudio(16, teamtalk::STREAMTYPE_VOICE, media::AudioFrame()));
+
+    // verify AudioMuxer survives by ensuring AudioMuxer starts generating silence again.
+    auto c = mixed_ticker.message_count();
+    while (mixed_frames.dequeue(mb) >= 0)
+    {
+        MBGuard const g(mb);
+        if (media::AudioFrame(mb).input_buffer[0] == 0 && c != mixed_ticker.message_count())
+            break;
+    }
+
+    // AudioContainer has a 3 second buffer @ 48KHz, so lets overflow that
+    auto offset = frm.sample_no;
+    while (frm.sample_no - offset < 48000 * 10)
+    {
+        REQUIRE(muxer.QueueUserAudio(16, teamtalk::STREAMTYPE_VOICE, frm));
+        frm.sample_no += FRAMESIZE;
+        for (short & i : buffer)
+            i = v;
+        ++v;
+    }
+
+    REQUIRE(muxer.QueueUserAudio(16, teamtalk::STREAMTYPE_VOICE, media::AudioFrame()));
+
+    // verify AudioMuxer survives by ensuring AudioMuxer starts generating silence again.
+    c = mixed_ticker.message_count();
+    while (mixed_frames.dequeue(mb) >= 0)
+    {
+        MBGuard const g(mb);
+        if (media::AudioFrame(mb).input_buffer[0] == 0 && c != mixed_ticker.message_count())
+            break;
+    }
+}
+
+TEST_CASE( "AudioMuxerRawSampleIndex" )
+{
+    media::AudioInputFormat const inputfmt(media::AudioFormat(48000, 2), static_cast<int>(48000 * .01));
+    const int TOTALSAMPLES = inputfmt.GetTotalSamples();
+    const int FRAMESIZE = inputfmt.samples;
+    const auto FMT = inputfmt.fmt;
+
+    ACE_Time_Value zero;
+    msg_queue_t mixed_frames;
+    msg_queue_t mixed_ticker;
+    auto QSIZE = 1024*1024*10;
+    mixed_frames.high_water_mark(QSIZE);
+    mixed_frames.low_water_mark(QSIZE);
+    mixed_ticker.high_water_mark(QSIZE);
+    mixed_ticker.low_water_mark(QSIZE);
+    AudioMuxer muxer(teamtalk::STREAMTYPE_VOICE);
+    auto mixedfunc = [&] (teamtalk::StreamTypes  /*sts*/, const media::AudioFrame& frm)
+    {
+        auto *mb = AudioFrameToMsgBlock(frm);
+        REQUIRE(mixed_frames.enqueue(mb, &zero) >= 0);
+    };
+    auto tickfunc = [&] (teamtalk::StreamTypes  /*sts*/, uint32_t sample_no)
+    {
+        media::AudioFrame tickfrm;
+        tickfrm.sample_no = sample_no;
+        REQUIRE(mixed_ticker.enqueue(AudioFrameToMsgBlock(tickfrm), &zero) >= 0);
+    };
+
+    muxer.RegisterMuxTick(tickfunc);
+    REQUIRE(muxer.RegisterMuxCallback(inputfmt, mixedfunc));
+
+    std::vector<short> buffer(TOTALSAMPLES, static_cast<short>(1));
+    media::AudioFrame frm(FMT, buffer.data(), FRAMESIZE);
+
+    REQUIRE(muxer.QueueUserAudio(16, teamtalk::STREAMTYPE_VOICE, frm));
+
+    ACE_Message_Block* mb = nullptr;
+    while (mixed_frames.dequeue(mb) >= 0)
+    {
+        MBGuard const g(mb);
+        if (media::AudioFrame(mb).input_buffer[0] == 1)
+            break;
+    }
+
+    buffer.assign(buffer.size(), static_cast<short>(2));
+    frm.sample_no += FRAMESIZE * 2; // sample index mismatch
+
+    REQUIRE(muxer.QueueUserAudio(16, teamtalk::STREAMTYPE_VOICE, frm));
+    while (mixed_frames.dequeue(mb) >= 0)
+    {
+        MBGuard const g(mb);
+        // audio frame (2) is lost
+        if (media::AudioFrame(mb).input_buffer[0] == 0)
+            break;
+    }
+
+    buffer.assign(buffer.size(), static_cast<short>(3));
+    frm.sample_no += FRAMESIZE * 3;
+
+    REQUIRE(muxer.QueueUserAudio(16, teamtalk::STREAMTYPE_VOICE, frm));
+    while (mixed_frames.dequeue(mb) >= 0)
+    {
+        MBGuard const g(mb);
+        if (media::AudioFrame(mb).input_buffer[0] == 3)
+            break;
+    }
+}
+
+#if defined(ENABLE_ENCRYPTION)
+TEST_CASE("TestHTTPS")
+{
+    if (GITHUBSKIP)
+    {
+        std::cout << "Skipping \"TestHTTPS\"... No Internet" << std::endl;
+        return;
+    }
+
+    std::string response1;
+    std::string response2;
+    std::string response3;
+    REQUIRE(1 == HttpGetRequest("http://www.bearware.dk/teamtalk/weblogin.php?ping=1", response1));
+    REQUIRE(1 == HttpGetRequest("https://www.bearware.dk/teamtalk/weblogin.php?ping=1", response2));
+    REQUIRE(response1 == response2);
+    REQUIRE(1 == HttpGetRequest("https://www.google.com", response3));
+}
+
+TEST_CASE("TestWebLogin")
+{
+    if (GITHUBSKIP)
+    {
+        std::cout << "Skipping \"TestHTTPS\"... No Internet" << std::endl;
+        return;
+    }
+
+    tstring token;
+    tstring loginid;
+    REQUIRE(LoginBearWareAccount(TTEXT("foo"), TTEXT("bar"), token, loginid) == WEBLOGIN_FAILED);
+}
+
+TEST_CASE("TestHTTPPost")
+{
+    if (GITHUBSKIP)
+    {
+        std::cout << "Skipping \"TestHTTPPost\"... No Internet" << std::endl;
+        return;
+    }
+    std::map<std::string, std::string> headers;
+    headers["Content-Type"] = "application/x-www-form-urlencoded";
+    std::string const content = "client=TeamTalk5&version=5.0.0.0";
+    std::string result;
+    REQUIRE(HttpPostRequest("http://www.bearware.dk/teamtalk/tt5update.php", content.c_str(), int(content.length()), headers, result) == 1);
+}
+
+TEST_CASE("TestHTTPPostData")
+{
+    if (GITHUBSKIP)
+    {
+        std::cout << "Skipping \"TestHTTPPost\"... No Internet" << std::endl;
+        return;
+    }
+    std::map<std::string, std::string> formdata;
+    formdata["client"] = "TeamTalk5";
+    formdata["version"] = "5.0.0.0";
+    std::string result;
+    REQUIRE(HttpPostRequest("http://www.bearware.dk/teamtalk/tt5update.php", formdata, result) == 1);
+    teamtalk::XMLDocument xmldoc("teamtalk", "1.0");
+    REQUIRE(xmldoc.Parse(result));
+    std::string const version = xmldoc.GetValue(false, "teamtalk/name", "");
+    REQUIRE(!version.empty());
+}
+#endif
+
+#if defined(ENABLE_FFMPEG)
+TEST_CASE("testThumbnail")
+{
+    // ffmpeg -i in.mp3 -i teamtalk.png -map 0:0 -map 1:0 -c copy -id3v2_version 3 -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" out.mp3
+
+    std::array<TTCHAR, TT_STRLEN> filename{};
+    tstrsncpy(filename.data(), TTEXT("testdata/mp3/thumbnail.mp3"), filename.size());
+
+    MediaFileProp mfp;
+    REQUIRE(GetMediaFileProp(filename.data(), mfp));
+    REQUIRE(mfp.video.IsValid() == false);
+
+    MediaStreamOutput const prop(media::AudioFormat(16000, 2), 1600, media::FOURCC_NONE);
+    FFmpegStreamer ffmpeg(filename.data(), prop);
+
+    REQUIRE(ffmpeg.Open());
+
+    std::promise<bool> done;
+    auto sig_done = done.get_future();
+
+    auto status = [&] (const MediaFileProp&  /*mfp*/, MediaStreamStatus status) {
+                      if (status == MEDIASTREAM_FINISHED)
+                          done.set_value(true);
+                  };
+
+    auto audio = [] (media::AudioFrame& /*audio_frame*/, ACE_Message_Block* /*mb_audio*/) {
+                     return false;
+                 };
+
+    auto video = [] (media::VideoFrame& /*video_frame*/, ACE_Message_Block* /*mb_video*/) {
+                    return false;
+                };
+
+    ffmpeg.RegisterStatusCallback(status, true);
+    ffmpeg.RegisterAudioCallback(audio, true);
+    ffmpeg.RegisterVideoCallback(video, true);
+
+    REQUIRE(ffmpeg.StartStream());
+
+    REQUIRE(sig_done.get());
+}
+#endif
+
+#if defined(ENABLE_ENCRYPTION)
+
+TEST_CASE("testSSLNonBlockConnector")
+{
+    ACE_Timer_Heap timer_queue;
+    ACE_Reactor r(new ACE_Select_Reactor(nullptr, &timer_queue), true);
+    auto grp = ACE_Thread_Manager::instance()->spawn(EventLoop, &r);
+    SyncReactor(r);
+
+    class MyClass : public StreamListener<CryptStreamHandler::StreamHandler_t>
+    {
+        ACE_Reactor* m_rr;
+    public:
+        MyClass(ACE_Reactor* r) : m_rr(r) {}
+        void OnOpened(CryptStreamHandler::StreamHandler_t& /*streamer*/) override { }
+        void OnClosed(CryptStreamHandler::StreamHandler_t& /*streamer*/) override { }
+        bool OnReceive(CryptStreamHandler::StreamHandler_t& /*streamer*/, const char* buff, int /*len*/) override
+        {
+            REQUIRE(std::string(buff).substr(0, 8) == "teamtalk");
+            m_rr->end_reactor_event_loop();
+            return true;
+        }
+        bool OnSend(CryptStreamHandler::StreamHandler_t& /*streamer*/) override { return true; }
+    } lsn(&r);
+
+    teamtalk::crypt_connector_t connector(&r, ACE_NONBLOCK);
+    ACE_SSL_Context* context = CryptStreamHandler::AddSSLContext(&r);
+    REQUIRE(context);
+    CryptStreamHandler::StreamHandler_t* csh = new CryptStreamHandler(&r);
+    csh->SetListener(&lsn);
+    ACE_Synch_Options const options(ACE_Synch_Options::USE_REACTOR, ACE_Time_Value(0,0));
+    auto addrs = DetermineHostAddress(TTEXT("127.0.0.1"), 10443);
+    REQUIRE(addrs.size());
+    int const ret = connector.connect(csh, addrs[0], options);
+    REQUIRE((ret == -1 && ACE_OS::last_error() == EWOULDBLOCK || ret == 0));
+
+    ACE_Thread_Manager::instance ()->wait_grp(grp);
+    csh->close();
+    CryptStreamHandler::RemoveSSLContext(&r);
+}
+
+TEST_CASE("testSSLBlockingConnector")
+{
+    ACE_Timer_Heap timer_queue;
+    ACE_Reactor r(new ACE_Select_Reactor(nullptr, &timer_queue), true);
+    auto grp = ACE_Thread_Manager::instance()->spawn(EventLoop, &r);
+    SyncReactor(r);
+
+    class MyClass: public StreamListener<CryptStreamHandler::StreamHandler_t>
+    {
+        ACE_Reactor* m_rr;
+    public:
+        MyClass(ACE_Reactor* r) : m_rr(r) {}
+        void OnOpened(CryptStreamHandler::StreamHandler_t& /*streamer*/) override { }
+        void OnClosed(CryptStreamHandler::StreamHandler_t&  /*streamer*/) override { }
+        bool OnReceive(CryptStreamHandler::StreamHandler_t&  /*streamer*/, const char* buff, int /*len*/) override
+        {
+            REQUIRE(std::string(buff).substr(0, 8) == "teamtalk");
+            m_rr->end_reactor_event_loop();
+            return true;
+        }
+        bool OnSend(CryptStreamHandler::StreamHandler_t&  /*streamer*/) override { return true; }
+    } lsn(&r);
+
+    teamtalk::crypt_connector_t connector(&r);
+    ACE_SSL_Context* context = CryptStreamHandler::AddSSLContext(&r);
+    REQUIRE(context);
+    CryptStreamHandler::StreamHandler_t* csh = new CryptStreamHandler(&r);
+    csh->SetListener(&lsn);
+    auto addrs = DetermineHostAddress(TTEXT("127.0.0.1"), 10443);
+    REQUIRE(addrs.size());
+    REQUIRE(connector.connect(csh, addrs[0]) == 0);
+
+    ACE_Thread_Manager::instance ()->wait_grp(grp);
+    csh->close();
+    CryptStreamHandler::RemoveSSLContext(&r);
+}
+
+TEST_CASE("testConnector")
+{
+    ACE_Timer_Heap timer_queue;
+    ACE_Reactor r(new ACE_Select_Reactor(nullptr, &timer_queue), true);
+    auto grp = ACE_Thread_Manager::instance()->spawn(EventLoop, &r);
+    SyncReactor(r);
+
+    class MyClass : public StreamListener<DefaultStreamHandler::StreamHandler_t>
+    {
+        ACE_Reactor* m_rr;
+    public:
+        MyClass(ACE_Reactor* r) : m_rr(r) {}
+        void OnOpened(DefaultStreamHandler::StreamHandler_t&  /*streamer*/) override {m_rr->end_reactor_event_loop();}
+        void OnClosed(DefaultStreamHandler::StreamHandler_t&  /*streamer*/) override {}
+        bool OnReceive(DefaultStreamHandler::StreamHandler_t&  /*streamer*/, const char* /*buff*/, int /*len*/) override { return true; }
+        bool OnSend(DefaultStreamHandler::StreamHandler_t&  /*streamer*/) override { return true; }
+    } lsn(&r);
+
+    //teamtalk::connector_t connector(&r);
+    ACE_Connector< DefaultStreamHandler, ACE_SOCK_CONNECTOR > connector(&r);
+    auto* csh = new DefaultStreamHandler(&r);
+    csh->SetListener(&lsn);
+    ACE_Synch_Options const options(ACE_Synch_Options::USE_REACTOR, ACE_Time_Value(0,0));
+    auto addrs = DetermineHostAddress(TTEXT("127.0.0.1"), 10443);
+    REQUIRE(addrs.size());
+    int const ret = connector.connect(csh, addrs[0], options);
+    REQUIRE(((ret == -1 && ACE_OS::last_error() == EWOULDBLOCK) || ret == 0));
+
+    ACE_Thread_Manager::instance ()->wait_grp(grp);
+    csh->close();
+}
+
+#endif
+
+
+#if defined(ENABLE_PORTAUDIO) && defined(WIN32)
+
+int paSamples = 0;
+uint32_t paTimeStamp = 0;
+
+int Foo_StreamCallback(const void* inputBuffer, void* outputBuffer,
+    unsigned long framesPerBuffer,
+    const PaStreamCallbackTimeInfo* timeInfo,
+    PaStreamCallbackFlags statusFlags,
+    void* pUserData)
+{
+    paSamples += framesPerBuffer;
+    if (!paTimeStamp)
+        paTimeStamp = GETTIMESTAMP();
+
+    return paContinue;
+}
+
+TEST_CASE("PortAudioRaw_SamplesPerSec")
+{
+    if (GITHUBSKIP)
+    {
+        std::cout << "Skipping \"PortAudioRaw_SamplesPerSec\"... No WASAPI" << std::endl;
+        return;
+    }
+
+    PaError err = Pa_Initialize();
+
+    PaDeviceIndex inputdeviceid = -1, outputdeviceid = -1;
+    PaHostApiIndex hostApi = Pa_HostApiTypeIdToHostApiIndex(paWASAPI);
+    if (hostApi != paHostApiNotFound)
+    {
+        const PaHostApiInfo* hostapi = Pa_GetHostApiInfo(hostApi);
+        if (hostapi)
+        {
+            inputdeviceid = hostapi->defaultInputDevice;
+            outputdeviceid = hostapi->defaultOutputDevice;
+        }
+    }
+    REQUIRE(outputdeviceid >= 0);
+
+    const PaDeviceInfo* ininfo = Pa_GetDeviceInfo(outputdeviceid);
+    REQUIRE(ininfo);
+    PaStreamParameters outputParameters = {};
+    outputParameters.device = outputdeviceid;
+    outputParameters.channelCount = 1;
+    outputParameters.hostApiSpecificStreamInfo = NULL;
+    outputParameters.sampleFormat = paInt16;
+    outputParameters.suggestedLatency = ininfo->defaultLowOutputLatency;
+
+    PaStream* outstream;
+    err = Pa_OpenStream(&outstream, nullptr, &outputParameters,
+                        ininfo->defaultSampleRate, uint32_t(ininfo->defaultSampleRate * .04),
+                        paClipOff, Foo_StreamCallback, static_cast<void*> (0));
+
+    REQUIRE(Pa_StartStream(outstream) == paNoError);
+    while (paSamples < ininfo->defaultSampleRate * 2)
+    {
+        Pa_Sleep(1000);
+
+        auto samplesDurationMSec = PCM16_SAMPLES_DURATION(paSamples, int(ininfo->defaultSampleRate));
+        auto durationMSec = GETTIMESTAMP() - paTimeStamp;
+        auto skew = int(samplesDurationMSec - durationMSec);
+        // std::cout << "Samples duration: " << samplesDurationMSec << " / " << durationMSec << "  " << skew << std::endl;
+
+        REQUIRE(skew < 0.08 * 1000);
+    }
+
+    Pa_Terminate();
+}
+
+TEST_CASE("PortAudio_SamplesPerSec")
+{
+    if (GITHUBSKIP)
+    {
+        std::cout << "Skipping \"PortAudio_SamplesPerSec\"... No WASAPI" << std::endl;
+        return;
+    }
+
+    auto snd = soundsystem::GetInstance();
+    auto grp = snd->OpenSoundGroup();
+
+    int inputdeviceid, outputdeviceid;
+    REQUIRE(snd->GetDefaultDevices(soundsystem::SOUND_API_WASAPI, inputdeviceid, outputdeviceid));
+    soundsystem::devices_t devs;
+    REQUIRE(snd->GetSoundDevices(devs));
+
+    auto ioutdev = std::find_if(devs.begin(), devs.end(), [outputdeviceid](soundsystem::DeviceInfo& d)
+        {
+            return d.id == outputdeviceid;
+        });
+
+    REQUIRE(ioutdev != devs.end());
+
+    soundsystem::DeviceInfo& outdev = *ioutdev;
+
+    uint32_t samples = 0, starttime = 0;
+    constexpr int SAMPLERATE = 48000, CHANNELS = 1;
+
+    class MyStream : public soundsystem::StreamPlayer
+    {
+        uint32_t& samples, &starttime;
+    public:
+        MyStream(uint32_t& s, uint32_t& st) : samples(s), starttime(st) {}
+        bool StreamPlayerCb(const soundsystem::OutputStreamer& streamer, short* buffer, int framesPerBuffer)
+        {
+            if (!starttime)
+                starttime = GETTIMESTAMP();
+            samples += framesPerBuffer;
+            return true;
+        }
+    } player(samples, starttime);
+
+    REQUIRE(snd->OpenOutputStream(&player, outputdeviceid, grp, SAMPLERATE, CHANNELS, uint32_t(SAMPLERATE * 0.04)));
+    REQUIRE(snd->StartStream(&player));
+
+    while (samples < uint32_t(outdev.default_samplerate * 2))
+    {
+        Pa_Sleep(1000);
+
+        auto samplesDurationMSec = PCM16_SAMPLES_DURATION(samples, int(outdev.default_samplerate));
+        auto durationMSec = GETTIMESTAMP() - starttime;
+        auto skew = int(samplesDurationMSec - durationMSec);
+
+        // std::cout << "Samples duration: " << samplesDurationMSec << " / " << durationMSec << "  " << skew << std::endl;
+
+        REQUIRE(skew < 0.08 * 1000);
+    }
+    REQUIRE(snd->CloseOutputStream(&player));
+    snd->RemoveSoundGroup(grp);
+}
+
+#endif
+
+TEST_CASE("VideoCapture")
+{
+    using namespace vidcap;
+    videocapture_t capture = VideoCapture::Create();
+
+    auto devs = capture->GetDevices();
+
+    vidcap::VidCapDevice dev;
+
+    for (size_t i=0;i<devs.size() && dev.vidcapformats.empty();++i)
+    {
+        if (!devs[i].vidcapformats.empty())
+            dev = devs[i];
+    }
+
+    if (dev.deviceid.empty())
+        return;
+
+    auto capformat = dev.vidcapformats.at(0);
+
+    std::condition_variable cv;
+
+    int frames = 10;
+    auto callback = [&] (media::VideoFrame& /*video_frame*/, ACE_Message_Block* /*mb_video*/)
+    {
+        frames--;
+        cv.notify_all();
+        return false;
+    };
+
+    REQUIRE(capture->InitVideoCapture(dev.deviceid, capformat));
+
+    REQUIRE(capture->RegisterVideoFormat(callback, capformat.fourcc));
+
+    REQUIRE(capture->StartVideoCapture());
+
+    do {
+        std::mutex mtx;
+        std::unique_lock<std::mutex> lck(mtx);
+        REQUIRE(cv.wait_for(lck, std::chrono::milliseconds(DEFWAIT)) == std::cv_status::no_timeout);
+    } while (frames >= 0);
+}
+
+TEST_CASE("ReactorLockedTimerStart_BUG")
+{
+    if (!TEAMTALK_KNOWN_BUGS)
+        return;
+
+    using namespace teamtalk;
+    using namespace soundsystem;
+
+    class MyClientNode : public ClientNodeBase
+                       , public VoiceLogListener
+    {
+        VoiceLogger m_vlog;
+    public:
+        MyClientNode() : m_vlog(this) {}
+        void OnMediaFileStatus(int , teamtalk::MediaFileStatus ,
+            const teamtalk::VoiceLogFile& ) override {}
+
+        bool SoundDuplexMode() override { return false; }
+
+        int GetUserID() const override { return 0; }
+        // Get ID of current channel (0 = not set)
+        int GetChannelID() override { return 0; }
+
+        bool QueuePacket(FieldPacket* ) override { return 0; }
+        VoiceLogger& GetVoiceLogger() override { return m_vlog; }
+
+        void AudioUserCallback(int , teamtalk::StreamType ,
+                               const media::AudioFrame & ) override {}
+
+        int TimerEvent(uint32_t , long ) override
+        {
+            return 0;
+        }
+        void StreamDuplexCb(const DuplexStreamer&, const short*, short*, int) override {}
+        SoundDeviceFeatures GetDuplexFeatures() override { return soundsystem::SOUNDDEVICEFEATURE_NONE; }
+    } myclient;
+
+    std::condition_variable cv_locked, cv_hold;;
+    std::mutex mtx;
+    bool locked = false;
+    auto reactorlock = [&]()
+    {
+        guard_t g(myclient.ReactorLock());
+        {
+            std::unique_lock<std::mutex> lck(mtx);
+            cv_locked.notify_all();
+            locked = true;
+        }
+
+        std::unique_lock<std::mutex> lck(mtx);
+        REQUIRE(cv_hold.wait_for(lck, std::chrono::milliseconds(DEFWAIT)) == std::cv_status::no_timeout);
+    };
+
+    std::thread tr(reactorlock);
+    tr.detach();
+
+    {
+        std::unique_lock<std::mutex> lck(mtx);
+        REQUIRE(cv_locked.wait_for(lck, std::chrono::milliseconds(DEFWAIT), [&locked]() { return locked; }));
+    }
+
+    auto reactor = myclient.GetEventLoop();
+    // Cannot schedule_timer because ClientNode::reactor_lock() is locked by 'tr'-thread
+    myclient.StartUserTimer(1 | USER_TIMER_MASK, 123, 0, ACE_Time_Value::zero, ACE_Time_Value::zero);
+
+    std::unique_lock<std::mutex> lck(mtx);
+    cv_hold.notify_all();
+
+    // Basically starting a timer should only be allowed by 
+    // ACE_Reactor-thread or another thread currently holding ACE_Reactor's lock.
+    //
+    // This issue is currently present in:
+    // - ClientNode::MediaPlaybackStatus()
+    // - ClientNode::MediaStreamStatusCallback()
+}
+
+#if defined(ENABLE_OPUSTOOLS) && defined(ENABLE_OPUS)
+
+TEST_CASE("OPUSFileEncDec")
+{
+    for (auto SAMPLERATE : {8000, 12000, 24000, 48000})
+    {
+#if defined(OPUS_FRAMESIZE_120_MS)
+        for (auto FRAMESIZE_SEC : {.0025, .005, .01, .02, .04, .06, .08, .1, .12})
+#else
+        for (auto FRAMESIZE_SEC : {.0025, .005, .01, .02, .04, .06})
+#endif
+        {
+            MediaFileInfo mfi = {};
+            mfi.audioFmt.nAudioFmt = AFF_WAVE_FORMAT;
+            mfi.audioFmt.nChannels = 2;
+            mfi.audioFmt.nSampleRate = SAMPLERATE;
+            mfi.uDurationMSec = 10 * 1000;
+            const size_t FRAMESIZE = mfi.audioFmt.nSampleRate * FRAMESIZE_SEC;
+            tsnprintf(mfi.szFileName, TT_STRLEN, TTEXT("originalfile_%d_%dmsec.wav"),
+                             mfi.audioFmt.nSampleRate, static_cast<int>(PCM16_SAMPLES_DURATION(FRAMESIZE, mfi.audioFmt.nSampleRate)));
+
+            REQUIRE(TT_DBG_WriteAudioFileTone(&mfi, 500));
+
+            WavePCMFile wavfile;
+            REQUIRE(wavfile.OpenFile(mfi.szFileName, true));
+
+            OpusEncFile opusenc;
+            std::array<tchar, TT_STRLEN> opusencfilename{};
+            tsnprintf(opusencfilename.data(), opusencfilename.size(), TTEXT("opusencfile_%d_%zumsec.ogg"),
+                             mfi.audioFmt.nSampleRate, PCM16_SAMPLES_DURATION(FRAMESIZE, mfi.audioFmt.nSampleRate));
+            REQUIRE(opusenc.Open(opusencfilename.data(), mfi.audioFmt.nChannels, mfi.audioFmt.nSampleRate, FRAMESIZE, OPUS_APPLICATION_AUDIO));
+
+            std::vector<short> buf(mfi.audioFmt.nChannels * FRAMESIZE);
+            int samples = 0;
+            while ((samples = wavfile.ReadSamples(buf.data(), FRAMESIZE)) > 0)
+            {
+                REQUIRE(opusenc.Encode(buf.data(), FRAMESIZE, samples != FRAMESIZE) >= 0);
+            }
+            opusenc.Close();
+            wavfile.Close();
+
+            OpusFile opusread;
+            REQUIRE(opusread.OpenFile(opusencfilename.data()));
+
+            OpusDecode opusdec;
+            REQUIRE(opusdec.Open(opusread.GetSampleRate(), opusread.GetChannels()));
+
+            std::array<tchar, TT_STRLEN> opusdecfilename{};
+            tsnprintf(opusdecfilename.data(), opusdecfilename.size(), TTEXT("opusdecfile_%d_%dmsec.wav"),
+                             mfi.audioFmt.nSampleRate, static_cast<int>(PCM16_SAMPLES_DURATION(FRAMESIZE, mfi.audioFmt.nSampleRate)));
+            REQUIRE(wavfile.NewFile(opusdecfilename.data(), opusread.GetSampleRate(), opusread.GetChannels()));
+
+            ogg_int64_t samplesduration = 0;
+            while (true)
+            {
+                int bytes = 0;
+                const auto *opusbuf = opusread.ReadEncoded(bytes, &samplesduration);
+                if (opusbuf == nullptr)
+                    break;
+
+                REQUIRE(opusdec.Decode(reinterpret_cast<const char*>(opusbuf), bytes, buf.data(), FRAMESIZE) == FRAMESIZE);
+                wavfile.AppendSamples(buf.data(), FRAMESIZE);
+            }
+
+            auto durationmsec = PCM16_SAMPLES_DURATION(samplesduration, mfi.audioFmt.nSampleRate);
+            // std::cout << SAMPLERATE << "@" << FRAMESIZE_SEC << " diff: " << mfi.uDurationMSec - durationmsec << std::endl;
+            REQUIRE(std::abs(static_cast<int>(durationmsec) - static_cast<int>(mfi.uDurationMSec)) <= FRAMESIZE_SEC * 1000);
+        }
+    }
+}
+
+TEST_CASE("OPUSFileSeek")
+{
+    constexpr auto SAMPLERATE = 12000;
+    constexpr auto FRAMESIZE_SEC = .04;
+    constexpr auto CHANNELS = 2;
+    MediaFileInfo mfi = {};
+    mfi.audioFmt.nAudioFmt = AFF_WAVE_FORMAT;
+    mfi.audioFmt.nChannels = CHANNELS;
+    mfi.audioFmt.nSampleRate = SAMPLERATE;
+    mfi.uDurationMSec = 10 * 1000;
+
+    const int FRAMESIZE = static_cast<int>(mfi.audioFmt.nSampleRate * FRAMESIZE_SEC);
+    tsnprintf(mfi.szFileName, TT_STRLEN, TTEXT("orgseekfile_%d_%dmsec.wav"),
+                     mfi.audioFmt.nSampleRate, static_cast<int>(PCM16_SAMPLES_DURATION(FRAMESIZE, mfi.audioFmt.nSampleRate)));
+
+    std::array<tchar, TT_STRLEN> opusencfilename{};
+    tsnprintf(opusencfilename.data(), opusencfilename.size(), TTEXT("opusseekfile_%d_%dmsec.ogg"),
+                     mfi.audioFmt.nSampleRate, static_cast<int>(PCM16_SAMPLES_DURATION(FRAMESIZE, mfi.audioFmt.nSampleRate)));
+
+    CreateOpusFile(mfi, opusencfilename.data(), FRAMESIZE);
+
+    // ensure we come back to file's origin after search
+    OggFile of;
+    OggFile of1;
+    ogg_page og;
+    ogg_page og1;
+    REQUIRE(of.Open(opusencfilename.data()));
+    REQUIRE(of1.Open(opusencfilename.data()));
+    int count = 10;
+    while((count--) != 0)
+    {
+        REQUIRE(of.ReadOggPage(og) == 1);
+        REQUIRE(of1.ReadOggPage(og1) == 1);
+    }
+    REQUIRE(of.LastGranulePos() == 48000 * mfi.uDurationMSec / 1000);
+    REQUIRE(of.ReadOggPage(og) == 1);
+    REQUIRE(of1.ReadOggPage(og1) == 1);
+    REQUIRE(ogg_page_granulepos(&og) == ogg_page_granulepos(&og1));
+
+    // validate frame-size and total number of samples
+    OpusFile opfile;
+    REQUIRE(opfile.OpenFile(opusencfilename.data()));
+    REQUIRE(PCM16_SAMPLES_DURATION(FRAMESIZE, opfile.GetSampleRate()) == 1000 * FRAMESIZE_SEC);
+    double const duration_sec = mfi.uDurationMSec / 1000.;
+    REQUIRE(opfile.GetTotalSamples() == SAMPLERATE * duration_sec);
+
+    auto const halfsamples = static_cast<ogg_int64_t>((duration_sec * mfi.audioFmt.nSampleRate) / 2);
+    REQUIRE(opfile.Seek(halfsamples));
+    ogg_int64_t samplesduration = 0;
+    int bytes = 0;
+    REQUIRE(opfile.ReadEncoded(bytes, &samplesduration));
+    REQUIRE(std::abs(halfsamples - samplesduration) <= FRAMESIZE);
+
+    // seek using log2
+    REQUIRE(of.Seek((FRAMESIZE * 10) * (48000 / SAMPLERATE), og));
+    REQUIRE(of.CurrentGranulePos() / (48000 / SAMPLERATE) == FRAMESIZE * 10);
+    REQUIRE(of1.SeekLog2((FRAMESIZE * 10) * (48000 / SAMPLERATE), og));
+    REQUIRE(of1.CurrentGranulePos() / (48000 / SAMPLERATE) == FRAMESIZE * 10);
+    REQUIRE(of.LastGranulePos() == of1.LastGranulePosLog2());
+    REQUIRE(of.Seek(((FRAMESIZE * 10) + FRAMESIZE / 3) * (48000 / SAMPLERATE), og));
+    REQUIRE(of1.SeekLog2(((FRAMESIZE * 10) + FRAMESIZE / 3) * (48000 / SAMPLERATE), og));
+    REQUIRE(of.LastGranulePos() == of1.LastGranulePosLog2());
+    std::vector<uint32_t> const seekpositions = { static_cast<uint32_t>(mfi.uDurationMSec * 0.31),
+                                            static_cast<uint32_t>(mfi.uDurationMSec * 0.0),
+                                            static_cast<uint32_t>(mfi.uDurationMSec * 1.0),
+                                            static_cast<uint32_t>(mfi.uDurationMSec * 0.777),
+                                            static_cast<uint32_t>(mfi.uDurationMSec * 0.333),
+                                            static_cast<uint32_t>(mfi.uDurationMSec * 1.0),
+                                            static_cast<uint32_t>(mfi.uDurationMSec * 0.0)};
+
+    for (uint32_t const sp : seekpositions)
+    {
+        REQUIRE(of.Seek(48000 * sp / 1000, og));
+        REQUIRE(of1.SeekLog2(48000 * sp / 1000, og));
+        REQUIRE(of.LastGranulePos() == of1.LastGranulePosLog2());
+    }
+
+    // decode from 0% onwards
+    OpusDecFile opusdecfile;
+    REQUIRE(opusdecfile.Open(opusencfilename.data()));
+    std::vector<short> frame(FRAMESIZE * CHANNELS);
+    int frames = 0;
+    while (opusdecfile.Decode(frame.data(), FRAMESIZE) == FRAMESIZE)frames++;
+    uint32_t duration_msec = PCM16_SAMPLES_DURATION(frames * FRAMESIZE, SAMPLERATE);
+    REQUIRE(duration_msec == mfi.uDurationMSec);
+    REQUIRE(opusdecfile.GetDurationMSec() == mfi.uDurationMSec);
+    opusdecfile.Close();
+
+    // decode from 90% onwards
+    REQUIRE(opusdecfile.Open(opusencfilename.data()));
+    auto offset_msec = .9 * mfi.uDurationMSec;
+    REQUIRE(opusdecfile.Seek(uint32_t(offset_msec)));
+    frames = 0;
+    while (opusdecfile.Decode(frame.data(), FRAMESIZE) == FRAMESIZE)frames++;
+    duration_msec = PCM16_SAMPLES_DURATION(frames * FRAMESIZE, SAMPLERATE);
+    REQUIRE(duration_msec == mfi.uDurationMSec - offset_msec);
+    REQUIRE(opusdecfile.GetDurationMSec() == mfi.uDurationMSec);
+
+    // check special handling of seeking to granule position 0 in Ogg file
+    REQUIRE(opusdecfile.Seek(0));
+    frames = 0;
+    while (opusdecfile.Decode(frame.data(), FRAMESIZE) == FRAMESIZE)frames++;
+    duration_msec = PCM16_SAMPLES_DURATION(frames * FRAMESIZE, SAMPLERATE);
+    REQUIRE(duration_msec == mfi.uDurationMSec);
+    REQUIRE(opusdecfile.GetDurationMSec() == mfi.uDurationMSec);
+
+    // check seek offsets
+    REQUIRE(opusdecfile.Seek(555));
+    auto diffMSec = opusdecfile.GetElapsedMSec() - ((555 / static_cast<int>(FRAMESIZE_SEC * 1000)) * static_cast<int>(FRAMESIZE_SEC * 1000));
+    REQUIRE(std::abs(int(diffMSec)) <= PCM16_SAMPLES_DURATION(FRAMESIZE, SAMPLERATE));
+    REQUIRE(opusdecfile.Seek(0));
+    REQUIRE(opusdecfile.GetElapsedMSec() == 0);
+
+    // check decode output after initial duration check
+    opusdecfile.Close();
+    REQUIRE(opusdecfile.Open(opusencfilename.data()));
+    REQUIRE(opusdecfile.GetDurationMSec() == mfi.uDurationMSec);
+    frames = 0;
+    while (opusdecfile.Decode(frame.data(), FRAMESIZE) == FRAMESIZE)frames++;
+    duration_msec = PCM16_SAMPLES_DURATION(frames * FRAMESIZE, SAMPLERATE);
+    REQUIRE(duration_msec == mfi.uDurationMSec);
+    REQUIRE(opusdecfile.GetDurationMSec() == mfi.uDurationMSec);
+}
+
+TEST_CASE("OPUSStreamer")
+{
+    constexpr auto IN_SAMPLERATE = 12000;
+    constexpr auto IN_FRAMESIZE_SEC = .04;
+    constexpr auto IN_CHANNELS = 2;
+
+    MediaFileInfo mfi = {};
+    mfi.audioFmt.nAudioFmt = AFF_WAVE_FORMAT;
+    mfi.audioFmt.nChannels = IN_CHANNELS;
+    mfi.audioFmt.nSampleRate = IN_SAMPLERATE;
+    mfi.uDurationMSec = 3 * 1000;
+
+    const int IN_FRAMESIZE = static_cast<int>(mfi.audioFmt.nSampleRate * IN_FRAMESIZE_SEC);
+    tsnprintf(mfi.szFileName, TT_STRLEN, TTEXT("opusstreamer_inputfile_%d_%dmsec.wav"),
+                     mfi.audioFmt.nSampleRate, static_cast<int>(PCM16_SAMPLES_DURATION(IN_FRAMESIZE, mfi.audioFmt.nSampleRate)));
+    std::array<tchar, TT_STRLEN> opusencfilename{};
+    tsnprintf(opusencfilename.data(), opusencfilename.size(), TTEXT("opusstreamer_inputfile_%d_%dmsec.ogg"),
+                     mfi.audioFmt.nSampleRate, static_cast<int>(PCM16_SAMPLES_DURATION(IN_FRAMESIZE, mfi.audioFmt.nSampleRate)));
+    CreateOpusFile(mfi, opusencfilename.data(), IN_FRAMESIZE);
+
+    constexpr auto OUT_SAMPLERATE = 48000;
+    constexpr auto OUT_CHANNELS = 1;
+    constexpr auto OUT_FRAMESIZE = static_cast<int>(OUT_SAMPLERATE * .06);
+
+    std::array<tchar, TT_STRLEN> opusstreamerfilename{};
+    tsnprintf(opusstreamerfilename.data(), opusstreamerfilename.size(), TTEXT("opusstreamer_outputfile_%d_%dmsec.wav"),
+                     OUT_SAMPLERATE, static_cast<int>(PCM16_SAMPLES_DURATION(OUT_FRAMESIZE, OUT_SAMPLERATE)));
+
+    WavePCMFile wavfile;
+    REQUIRE(wavfile.NewFile(opusstreamerfilename.data(), OUT_SAMPLERATE, OUT_CHANNELS));
+
+    MediaStreamOutput const mso(media::AudioFormat(OUT_SAMPLERATE, OUT_CHANNELS), OUT_FRAMESIZE);
+
+    std::condition_variable cv_finished;
+    std::condition_variable cv_started;
+    std::condition_variable cv_paused;
+    std::condition_variable cv_playing;
+    std::condition_variable cv_error;
+    std::mutex mtx;
+
+    auto statusfunc = [&](const MediaFileProp& mfp, MediaStreamStatus status)
+    {
+        switch (status)
+        {
+        case MEDIASTREAM_STARTED :
+            cv_started.notify_all();
+            MYTRACE(TTEXT("Started\n"));
+            break;
+        case MEDIASTREAM_ERROR :
+            REQUIRE(false);
+            cv_error.notify_all();
+            break;
+        case MEDIASTREAM_PLAYING :
+            cv_playing.notify_all();
+            MYTRACE(TTEXT("Playing %u msec\n"), mfp.elapsed_ms);
+            break;
+        case MEDIASTREAM_PAUSED :
+            REQUIRE(false);
+            cv_paused.notify_all();
+            break;
+        case MEDIASTREAM_FINISHED :
+            cv_finished.notify_all();
+            MYTRACE(TTEXT("Finished %u msec\n"), mfp.elapsed_ms);
+            break;
+        default :
+            REQUIRE(false);
+            break;
+        }
+    };
+
+    auto audiofunc = [&](media::AudioFrame& audio_frame, ACE_Message_Block* /*mb_audio*/)
+    {
+        wavfile.AppendSamples(audio_frame.input_buffer, audio_frame.input_samples);
+        return false;
+    };
+
+    std::unique_lock<std::mutex> lck(mtx);
+
+    std::unique_ptr<OpusFileStreamer> ofs;
+    ofs = std::make_unique<OpusFileStreamer>(opusencfilename.data(), mso);
+    ofs->RegisterStatusCallback(statusfunc, true);
+    ofs->RegisterAudioCallback(audiofunc, true);
+    REQUIRE(ofs->Open());
+    REQUIRE(ofs->StartStream());
+    REQUIRE(cv_finished.wait_for(lck, std::chrono::milliseconds(mfi.uDurationMSec * 2)) == std::cv_status::no_timeout);
+}
+
+#endif
+
+TEST_CASE("TimeConvert")
+{
+    auto const tv = std::chrono::system_clock::now();
+    tstring line = TTEXT("foo ");
+    teamtalk::AppendProperty(TTEXT("tm"), tv, line);
+    line += EOL;
+    teamtalk::mstrings_t props;
+    teamtalk::ExtractProperties(line, props);
+    std::chrono::system_clock::time_point tv2;
+    REQUIRE(teamtalk::GetProperty(props, TTEXT("tm"), tv2));
+    REQUIRE(std::chrono::system_clock::to_time_t(tv) == std::chrono::system_clock::to_time_t(tv2));
+}
+
+TEST_CASE("FileIO")
+{
+    {
+        MyFile f;
+        REQUIRE(f.NewFile(TTEXT("file.foo")));
+
+        for (char c = 'A'; c <= 'z'; ++c)
+            REQUIRE(f.Write(&c, 1) == 1);
+    }
+    {
+        MyFile f;
+        REQUIRE(f.Open(TTEXT("file.foo")));
+
+        for (char c = 'A'; c <= 'z'; ++c)
+        {
+            char t = 0;
+            REQUIRE(f.Read(&t, 1));
+            REQUIRE(t == c);
+        }
+    }
+
+    std::array<char, 256> buf_myfile{};
+    std::array<char, 256> buf_ace{};
+    int i = 0;
+    for (char c = 'A'; c <= 'z'; ++c, i++)
+    {
+        buf_myfile[i] = c;
+        buf_ace[i] = c;
+    }
+    auto *const ORG_BUF = buf_myfile.data();
+
+    {
+        MyFile f;
+        ACE_FILE_IO file_ace;
+        ACE_FILE_Connector con;
+        REQUIRE(f.NewFile(TTEXT("file.foo")));
+        REQUIRE(f.Write(ORG_BUF, i));
+        // do same with ACE_FILE_IO
+        REQUIRE(con.connect(file_ace, ACE_FILE_Addr(TTEXT("file.ace")), nullptr, ACE_Addr::sap_any, 0, O_RDWR | O_CREAT | O_TRUNC | O_BINARY) >= 0);
+        REQUIRE(file_ace.send(ORG_BUF, i));
+
+        std::array<char, 10> buf2{};
+        REQUIRE(f.Seek(10, std::ios_base::beg));  // now index 10
+        REQUIRE(f.Tell() == 10);
+        REQUIRE(f.Read(buf2.data(), 10) == 10); // now index 20
+        REQUIRE(memcmp(&ORG_BUF[10], buf2.data(), 10) == 0);
+        REQUIRE(f.Tell() == 20);
+        memset(buf2.data(), 0, buf2.size());
+        // do same with ACE_FILE_IO
+        REQUIRE(file_ace.seek(10, SEEK_SET) >= 0);
+        REQUIRE(file_ace.recv(buf2.data(), 10) == 10);
+        REQUIRE(memcmp(&ORG_BUF[10], buf2.data(), 10) == 0);
+        REQUIRE(file_ace.tell() == 20);
+        memset(buf2.data(), 0, buf2.size());
+
+        for (char & i : buf2)
+            i = '%';
+
+        REQUIRE(f.Seek(10, std::ios_base::cur)); // now index 30
+        REQUIRE(f.Tell() == 30);
+        REQUIRE(f.Write(buf2.data(), 10) == 10); // now index 40
+        REQUIRE(f.Tell() == 40);
+        // do same with ACE_FILE_IO
+        REQUIRE(file_ace.seek(10, SEEK_CUR) >= 0);
+        REQUIRE(file_ace.tell() == 30);
+        REQUIRE(file_ace.send(buf2.data(), 10) == 10);
+        REQUIRE(file_ace.tell() == 40);
+
+        REQUIRE(f.Seek(0, std::ios_base::beg));
+        memset(buf_myfile.data(), 0, buf_myfile.size());
+        REQUIRE(f.Read(buf_myfile.data(), buf_myfile.size()) == i);
+        REQUIRE(memcmp(buf_myfile.data(), ORG_BUF, 20) == 0);
+        REQUIRE(memcmp(&buf_myfile[30], buf2.data(), 10) == 0);
+        // do same with ACE_FILE_IO
+        REQUIRE(file_ace.seek(0, SEEK_SET) >= 0);
+        memset(buf_ace.data(), 0, buf_ace.size());
+        REQUIRE(file_ace.recv(buf_ace.data(), buf_ace.size()) == i);
+        REQUIRE(memcmp(buf_ace.data(), ORG_BUF, 20) == 0);
+        REQUIRE(memcmp(&buf_ace[30], buf2.data(), 10) == 0);
+
+        for (char & i : buf2)
+            i = '@';
+        REQUIRE(f.Seek(10, std::ios_base::end));
+        REQUIRE(f.Write(buf2.data(), 10) == 10);
+        REQUIRE(f.Read(buf_myfile.data(), 10) == 0);
+        // do same with ACE_FILE_IO
+        REQUIRE(file_ace.seek(10, SEEK_END) >= 0);
+        REQUIRE(file_ace.send(buf2.data(), 10) == 10);
+        REQUIRE(file_ace.recv(buf_ace.data(), 10) == 0);
+    }
+
+    {
+        MyFile f;
+        ACE_FILE_IO file_ace;
+        ACE_FILE_Connector con;
+
+        memset(buf_myfile.data(), 0, buf_myfile.size());
+        memset(buf_ace.data(), 0, buf_ace.size());
+
+        REQUIRE(f.Open(TTEXT("file.foo"), true));
+        REQUIRE(con.connect(file_ace, ACE_FILE_Addr(TTEXT("file.ace")), nullptr, ACE_Addr::sap_any, 0, O_RDONLY | O_BINARY) >= 0);
+
+        REQUIRE(f.Read(buf_myfile.data(), buf_myfile.size()) > 0);
+        REQUIRE(file_ace.recv(buf_ace.data(), buf_ace.size()) > 0);
+        REQUIRE(f.Tell() == file_ace.tell());
+        for (std::size_t i=0;i<buf_ace.size();i++)
+            REQUIRE(buf_myfile[i] == buf_ace[i]);
+
+        REQUIRE(f.Seek(-5, std::ios_base::end));
+        REQUIRE(file_ace.seek(-5, SEEK_END) >= 0);
+        REQUIRE(f.Tell() == file_ace.tell());
+
+        REQUIRE(f.Read(buf_myfile.data(), buf_myfile.size()) > 0);
+#if defined(WIN32)
+        if (sizeof(void*) == 4)
+        {
+            // Bug in ACE_FILE_IO
+            REQUIRE(file_ace.recv(buf_ace.data(), buf_ace.size()) == 0);
+            REQUIRE(f.Tell() != file_ace.tell());
+        }
+        else
+#endif
+        {
+            REQUIRE(file_ace.recv(buf_ace.data(), buf_ace.size()) > 0);
+            REQUIRE(f.Tell() == file_ace.tell());
+        }
+    }
+
+    {
+        MyFile f;
+        ACE_FILE_IO file_ace;
+        ACE_FILE_Connector con;
+
+        REQUIRE(f.Open(TTEXT("file.foo"), false));
+        REQUIRE(f.Seek(10, std::ios_base::cur));
+        REQUIRE(f.Tell() == 10);
+        // do same with ACE_FILE_IO
+        REQUIRE(con.connect(file_ace, ACE_FILE_Addr(TTEXT("file.ace")), nullptr, ACE_Addr::sap_any, 0, O_RDWR | O_BINARY) >= 0);
+        REQUIRE(file_ace.seek(10, SEEK_CUR));
+        REQUIRE(file_ace.tell() == 10);
+
+        REQUIRE(f.Write(ORG_BUF, i) == i);
+        REQUIRE(f.Read(buf_myfile.data(), 1) == 1);
+        // do same with ACE_FILE_IO
+        REQUIRE(file_ace.send(ORG_BUF, i) == i);
+        REQUIRE(file_ace.recv(buf_ace.data(), 1) == 1);
+    }
+}
+
+TEST_CASE( "TimeZoneConversion" )
+{
+    auto const now = std::chrono::system_clock::now();
+    tstring command = TTEXT("foo ");
+    teamtalk::AppendProperty(TTEXT("tm"), now, command);
+
+    teamtalk::mstrings_t properties;
+    REQUIRE(teamtalk::ExtractProperties(command, properties) == 1);
+
+    std::chrono::system_clock::time_point tm;
+    REQUIRE(teamtalk::GetProperty(properties, TTEXT("tm"), tm));
+    REQUIRE(std::chrono::system_clock::to_time_t(now) == std::chrono::system_clock::to_time_t(tm));
+
+    time_t const t_old = std::chrono::system_clock::to_time_t(tm);
+    struct tm* tm_old = std::localtime(&t_old);
+
+    struct tm tm_now = {};
+    tm_now.tm_isdst = -1;
+    tm_now.tm_year = tm_old->tm_year;
+    tm_now.tm_mon = tm_old->tm_mon;
+    tm_now.tm_mday = tm_old->tm_mday;
+    tm_now.tm_hour = tm_old->tm_hour;
+    tm_now.tm_min = tm_old->tm_min;
+    tm_now.tm_sec = tm_old->tm_sec;
+
+    time_t const t_now = std::mktime(&tm_now);
+    REQUIRE(t_now == t_old);
+}
+
+TEST_CASE( "IPExtract" )
+{
+    REQUIRE(InetAddrFamily(TTEXT("192.168.1.1")) == AF_INET);
+    REQUIRE(InetAddrFamily(TTEXT("2a02:9b0:402b:eed8:849b:310c:25c:bdda")) == AF_INET6);
+    REQUIRE(InetAddrFamily(TTEXT("jsdofkjsodfj")) < 0);
+
+    REQUIRE(INetAddrNetwork(TTEXT("192.168.1.1"), 32) == TTEXT("192.168.1.1"));
+    REQUIRE(INetAddrNetwork(TTEXT("192.168.1.255"), 31) == TTEXT("192.168.1.254"));
+    REQUIRE(INetAddrNetwork(TTEXT("192.168.1.1"), 24) == TTEXT("192.168.1.0"));
+    REQUIRE(INetAddrNetwork(TTEXT("192.168.1.1"), 23) == TTEXT("192.168.0.0"));
+    REQUIRE(INetAddrNetwork(TTEXT("192.168.129.1"), 23) == TTEXT("192.168.128.0"));
+
+    REQUIRE(INetAddrNetwork(TTEXT("2a02:9b0:402b:eed8:849b:310c:25c:bdda"), 32) == TTEXT("2a02:9b0::"));
+    REQUIRE(INetAddrNetwork(TTEXT("2a81::bdda"), 9) == TTEXT("2a80::"));
+    REQUIRE(INetAddrNetwork(TTEXT("2a02:9b0:402b:eed8:849b:310c:25c:bdda"), 128) == TTEXT("2a02:9b0:402b:eed8:849b:310c:25c:bdda"));
+}
+
+TEST_CASE( "MatchBan" )
+{
+    teamtalk::BannedUser banned_ipv4;
+    banned_ipv4.bantype = BANTYPE_IPADDR;
+    banned_ipv4.ipaddr = TTEXT("192.168.1.111");
+
+    teamtalk::BannedUser bancheck;
+
+    bancheck.ipaddr = TTEXT("192.168.1.111");
+    REQUIRE(banned_ipv4.Match(bancheck));
+
+    banned_ipv4.ipaddr = TTEXT("192.168.1.111/32");
+    REQUIRE(banned_ipv4.Match(bancheck));
+
+    banned_ipv4.ipaddr = TTEXT("192.168.0.0/23");
+    REQUIRE(banned_ipv4.Match(bancheck));
+
+    bancheck.ipaddr = TTEXT("192.168.2.111");
+    REQUIRE(banned_ipv4.Match(bancheck) == false);
+
+    teamtalk::BannedUser banned_ipv6;
+    banned_ipv6.bantype = BANTYPE_IPADDR;
+    banned_ipv6.ipaddr = TTEXT("2a02:9b0:402b:eed8:849b:310c:25c:bdda");
+
+    bancheck.ipaddr = TTEXT("2a02:9b0:402b:eed8:849b:310c:25c:bdda");
+    REQUIRE(banned_ipv6.Match(bancheck));
+
+    banned_ipv6.ipaddr = TTEXT("2a02:9b0:402b:eed8:849b:310c:25c:bdda/128");
+    REQUIRE(banned_ipv6.Match(bancheck));
+
+    banned_ipv6.ipaddr = TTEXT("2a02:09b0:402b:eed8::/63");
+    REQUIRE(banned_ipv6.Match(bancheck));
+
+    banned_ipv6.ipaddr = TTEXT("2a02:9b0:402b:eed8:849b:310c:25c:bdda/128");
+    REQUIRE(banned_ipv6.Match(bancheck));
+
+    bancheck.ipaddr = TTEXT("192.168.1.111");
+    REQUIRE(banned_ipv6.Match(bancheck) == false);
+}
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
