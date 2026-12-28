@@ -1,0 +1,58 @@
+name: Ubuntu 22 Server
+
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    branches: [ "master" ]
+  workflow_dispatch:
+
+env:
+  GITHUBSKIP: 1
+
+jobs:
+  build-server:
+    if: "!startsWith(github.head_ref, 'debug') || startsWith(github.head_ref, 'debug-linux')"
+    runs-on: ubuntu-22.04
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        submodules: true
+
+    - name: Update Ubuntu repository
+      run: sudo apt-get update
+
+    - name: Install server build dependencies
+      run: |
+        sudo apt-get install -y \
+          autoconf \
+          cmake \
+          g++ \
+          libasound2-dev \
+          libglib2.0-dev \
+          libpcap-dev \
+          libpulse-dev \
+          libspeechd-dev \
+          libssl-dev \
+          libtool \
+          libxss-dev \
+          nasm \
+          ninja-build \
+          p7zip-full \
+          pkg-config \
+          wget \
+          xz-utils
+
+    - name: Build TeamTalk5 Standard Server (tt5srv) for Ubuntu 22.04
+      working-directory: ${{github.workspace}}
+      run: |
+        source env.sh
+        make CMAKE_EXTRA="-G Ninja -DFEATURE_WEBRTC=OFF -DBUILD_TEAMTALK_LIBRARY_UNITTEST_CATCH2=OFF -DBUILD_TEAMTALK_LIBRARY_UNITTEST_CATCH2_PERF=OFF -DBUILD_TEAMTALK_CLIENTS=OFF -DBUILD_TEAMTALK_SERVERS=ON -DBUILD_TEAMTALK_SERVER_SRVEXE=ON -DBUILD_TEAMTALK_SERVER_SRVEXEPRO=OFF -DBUILD_TEAMTALK_LIBRARY_LIBPRO=OFF -DBUILD_TEAMTALK_LIBRARY_DLLPRO=OFF -DBUILD_TEAMTALK_DOCUMENTATION=OFF -DBUILD_TEAMTALK_LIBRARY_JAR=OFF -DBUILD_TEAMTALK_LIBRARY_JARPRO=OFF -DTOOLCHAIN_INSTALL_PREFIX=${{runner.workspace}}/toolchain-install -DCMAKE_INSTALL_PREFIX=${{runner.workspace}}/install-server" CMAKE_BUILD_EXTRA="--target tt5srv" -C Build ubuntu22
+
+    - name: Upload tt5srv artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: teamtalk5-tt5srv-ubuntu22
+        path: ${{github.workspace}}/Server/tt5srv
