@@ -22,7 +22,6 @@
  */
 
 #include "MediaPlayback.h"
-#include "myace/MyACE.h"
 
 #if defined(ENABLE_WEBRTC)
 #include "avstream/WebRTCPreprocess.h"
@@ -67,6 +66,8 @@ MediaPlayback::~MediaPlayback()
         // block to ensure all audio has been played
         MYTRACE_COND(DEBUG_MEDIAPLAYBACK, TTEXT("~MediaPlayback - %p. Waiting. ID: %d\n"), this, m_userdata);
         m_drained.get(wait);
+        if (!m_sndsys->IsStreamStopped(this))
+            m_sndsys->StopStream(this);
     }
 
     m_streamer.reset();
@@ -75,10 +76,7 @@ MediaPlayback::~MediaPlayback()
 
     std::scoped_lock const g(m_mutex);
     while (!m_audio_buffer.empty())
-    {
-        m_audio_buffer.front()->release();
         m_audio_buffer.pop();
-    }
     MYTRACE_COND(DEBUG_MEDIAPLAYBACK, TTEXT("~MediaPlayback - %p. ID: %d\n"), this, m_userdata);
 }
 
@@ -92,8 +90,8 @@ bool MediaPlayback::OpenFile(const tstring& filename)
     m_streamer = MakeMediaFileStreamer(filename, outprop);
     if (m_streamer && m_streamer->Open())
     {
-        m_streamer->RegisterVideoCallback([this](auto && PH1, auto && PH2) { return MediaStreamVideoCallback(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2)); }, true);
-        m_streamer->RegisterAudioCallback([this](auto && PH1, auto && PH2) { return MediaStreamAudioCallback(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2)); }, true);
+        m_streamer->RegisterVideoCallback([this](auto && PH1, auto && PH2) { MediaStreamVideoCallback(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2)); }, true);
+        m_streamer->RegisterAudioCallback([this](auto && PH1, auto && PH2) { MediaStreamAudioCallback(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2)); }, true);
         m_streamer->RegisterStatusCallback([this](auto && PH1, auto && PH2) { MediaStreamStatusCallback(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2)); }, true);
         return true;
     }
@@ -214,31 +212,29 @@ bool MediaPlayback::SetupWebRTCPreprocess(const webrtc::AudioProcessing::Config&
     m_apm->ApplyConfig(webrtc);
     if (m_apm->Initialize() != webrtc::AudioProcessing::kNoError)
     {
-        m_apm.release();
+        m_apm = nullptr;
         return false;
     }
     return true;
 }
 #endif
 
-bool MediaPlayback::MediaStreamVideoCallback(media::VideoFrame&  /*video_frame*/,
-                                             ACE_Message_Block*  /*mb_video*/)
+void MediaPlayback::MediaStreamVideoCallback(media::VideoFrame&  /*video_frame*/,
+                                             msgblock_t  /*mb_video*/)
 {
-    return false;
 }
 
-bool MediaPlayback::MediaStreamAudioCallback(media::AudioFrame&  /*audio_frame*/,
-                                             ACE_Message_Block* mb_audio)
+void MediaPlayback::MediaStreamAudioCallback(media::AudioFrame&  /*audio_frame*/,
+                                             msgblock_t mb_audio)
 {
     std::scoped_lock const g(m_mutex);
     if (m_audio_buffer.size() > 10)
     {
         MYTRACE_COND(DEBUG_MEDIAPLAYBACK, TTEXT("Media Playback buffer full. Discarding audio frame.\n"));
-        return false;
+        return;
     }
 
-    m_audio_buffer.push(mb_audio);
-    return true;
+    m_audio_buffer.push(std::move(mb_audio));
 }
 
 void MediaPlayback::MediaStreamStatusCallback(const MediaFileProp& mfp,
@@ -247,14 +243,11 @@ void MediaPlayback::MediaStreamStatusCallback(const MediaFileProp& mfp,
     switch (status)
     {
     case MEDIASTREAM_STARTED :
-        if (m_sndsys->IsStreamStopped(this))
+        if (m_sndsys->IsStreamStopped(this) && !m_sndsys->StartStream(this))
         {
-            if (!m_sndsys->StartStream(this))
-            {
-                std::scoped_lock const g(m_mutex);
-                m_status = MEDIASTREAM_ERROR;
-                m_drained.set(true); // ensure we don't wait for 'finished'
-            }
+            std::scoped_lock const g(m_mutex);
+            m_status = MEDIASTREAM_ERROR;
+            m_drained.set(true); // ensure we don't wait for 'finished'
         }
     case MEDIASTREAM_NONE :
     case MEDIASTREAM_PLAYING :
@@ -285,13 +278,13 @@ bool MediaPlayback::StreamPlayerCb(const soundsystem::OutputStreamer& streamer,
 {
     SubmitPreProgress();
 
-    ACE_Message_Block* mb = nullptr;
+    MsgBlock* mb = nullptr;
     {
         std::scoped_lock const g(m_mutex);
 
         if (!m_audio_buffer.empty())
         {
-            mb = m_audio_buffer.front();
+            mb = m_audio_buffer.front().release();
             m_audio_buffer.pop();
         }
         else if (m_status == MEDIASTREAM_FINISHED)
@@ -310,7 +303,7 @@ bool MediaPlayback::StreamPlayerCb(const soundsystem::OutputStreamer& streamer,
 
     if (mb != nullptr)
     {
-        MBGuard const gmb(mb);
+        std::unique_ptr<MsgBlock> const gmb(mb);
         media::AudioFrame const frm(mb);
 
         if (m_resampler)

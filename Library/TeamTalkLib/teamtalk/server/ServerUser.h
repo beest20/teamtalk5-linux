@@ -37,11 +37,7 @@
 
 #include <ace/INET_Addr.h>
 #include <ace/Message_Queue.h>
-#include <ace/Synch.h>
-#include <ace/Synch_Traits.h>
-#include <ace/Time_Value.h>
 
-#include <array>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -214,7 +210,7 @@ namespace teamtalk {
     private:
         enum CmdProcessing
         {
-            CMD_ABORT, CMD_SUSPENDED, CMD_DONE
+            CMD_ABORT, CMD_SUSPENDED, CMD_DONE,
         };
         CmdProcessing ProcessCommand(const std::string& cmdline, bool was_suspended);
         ErrorMsg HandleCommand(const tstring& cmd, const mstrings_t& properties);

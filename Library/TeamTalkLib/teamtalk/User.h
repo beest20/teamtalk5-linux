@@ -27,8 +27,6 @@
 #include "Common.h"
 #include "PacketLayout.h"
 
-#include <ace/Basic_Types.h>
-
 #include <map>
 
 namespace teamtalk {
@@ -38,7 +36,7 @@ namespace teamtalk {
     class User
     {
     public:
-        User(int userid);
+        explicit User(int userid);
         virtual ~User();
 
         int GetUserID() const { return m_userid; }

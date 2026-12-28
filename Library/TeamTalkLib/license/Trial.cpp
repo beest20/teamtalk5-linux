@@ -28,20 +28,16 @@
 #include <ace/INet/HTTP_ClientRequestHandler.h>
 #include <ace/INet/HTTP_Status.h>
 #include <ace/INet/HTTP_URL.h>
-#include <ace/Thread_Manager.h>
 
+#if defined(WIN32)
 #include <array>
+#endif
 #include <atomic>
 #include <cassert>
 #include <cstdint>
-#include <cstdlib>
-#include <ctime>
 #include <iostream>
 #include <map>
-
-#if defined(WIN32)
-#include <tchar.h>
-#endif
+#include <thread>
 
 tstring g_lpszRegName;
 tstring g_lpszRegKey;
@@ -70,10 +66,10 @@ void LicenseCheck()
 tstring GetProcessName()
 {
     std::array<tchar, MAX_PATH> buff{};
-    GetModuleFileName(NULL, buff.data(), MAX_PATH);
+    GetModuleFileName(nullptr, buff.data(), MAX_PATH);
 
     const tchar* p = tstrrchr(buff.data(), DIRECTORY_SEPARATOR_CHAR);
-    if(p)
+    if(p != nullptr)
         return ++p;
 
     return buff.data();
@@ -111,13 +107,13 @@ tstring GetProcessName()
 
 using http_prop_t = std::map<std::string, std::string>;
 
-ACE_THR_FUNC_RETURN perform_check(void *arg)
+static void PerformCheck()
 {
     std::string url(TEAMTALK_SDK_URL);
 
     http_prop_t http_prop;
 
-#if defined(ACE_WIN32)
+#if defined(WIN32)
     http_prop["os"] =  (sizeof(void*) == sizeof(uint64_t)? "win64" : "win32");
 #elif defined(ACE_HAS_IPHONE)
     http_prop["os"] =  (sizeof(void*) == sizeof(uint64_t)? "ios64" : "ios32");
@@ -132,26 +128,26 @@ ACE_THR_FUNC_RETURN perform_check(void *arg)
     http_prop["version"] = TEAMTALK_VERSION;
 
     std::string process = UnicodeToUtf8(GetProcessName().c_str());
-    http_prop["program"] = URLEncode(process.c_str());
+    http_prop["program"] = URLEncode(process);
     if (!g_lpszRegName.empty())
     {
         std::string regname = UnicodeToUtf8(g_lpszRegName);
-        http_prop["regname"] = URLEncode(regname.c_str());
+        http_prop["regname"] = URLEncode(regname);
     }
     if (!g_lpszRegKey.empty())
     {
         std::string regkey = UnicodeToUtf8(g_lpszRegKey);
-        http_prop["regkey"] = URLEncode(regkey.c_str());
+        http_prop["regkey"] = URLEncode(regkey);
     }
 
     for(http_prop_t::const_iterator i=http_prop.begin();i!=http_prop.end();)
     {
         url += i->first;
-        url += "=";
+        url += '=';
         url += i->second;
         i++;
         if(i != http_prop.end())
-            url += "&";
+            url += '&';
     }
 
     ACE::HTTP::Status::Code statusCode;
@@ -167,11 +163,9 @@ ACE_THR_FUNC_RETURN perform_check(void *arg)
             break;
         }
     }
-
-    return {};
 }
 
 void ValidTeamTalkSDK()
 {
-    ACE_Thread_Manager::instance ()->spawn(perform_check, nullptr);
+    std::thread(PerformCheck).detach();
 }

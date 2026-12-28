@@ -27,17 +27,13 @@
 #include "ClientChannel.h"
 #include "DesktopShare.h"
 #include "StreamPlayers.h"
-
 #include "avstream/SoundSystem.h"
 #include "codec/MediaUtil.h"
+#include "myace/MyACE.h"
 #include "teamtalk/Common.h"
 #include "teamtalk/PacketHelper.h"
 #include "teamtalk/PacketLayout.h"
-
-#include "myace/MyACE.h"
 #include "teamtalk/User.h"
-
-#include <ace/Message_Block.h>
 
 #include <array>
 #include <cstdint>
@@ -65,7 +61,7 @@ namespace teamtalk {
     class JitterCalculator
     {
     public:
-        JitterCalculator(int userid):
+        explicit JitterCalculator(int userid):
             m_userid(userid){ };
 
         void SetConfig(const JitterControlConfig& config);
@@ -201,12 +197,12 @@ namespace teamtalk {
         void ResetAudioFilePlayer();
 
         // 'g' is the held reactor lock. It is released while decoding.
-        ACE_Message_Block* GetVideoCaptureFrame(guard_t& g);
+        std::unique_ptr<MsgBlock> GetVideoCaptureFrame(guard_t& g);
         bool GetVideoCaptureCodec(VideoCodec& codec) const;
         void CloseVideoCapturePlayer();
 
         // 'g' is the held reactor lock. It is released while decoding.
-        ACE_Message_Block* GetVideoFileFrame(guard_t& g);
+        std::unique_ptr<MsgBlock> GetVideoFileFrame(guard_t& g);
         bool GetVideoFileCodec(VideoCodec& codec) const;
         void CloseVideoFilePlayer();
 

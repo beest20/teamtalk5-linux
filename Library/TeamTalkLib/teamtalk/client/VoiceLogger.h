@@ -27,8 +27,8 @@
 #include "ClientUser.h"
 
 #include "codec/WaveFile.h"
-#include "mystd/MyStd.h"
 #include "myace/TimerHandler.h"
+#include "mystd/MyStd.h"
 #include "teamtalk/Common.h"
 #include "teamtalk/PacketLayout.h"
 #include "teamtalk/client/ClientChannel.h"
@@ -159,7 +159,7 @@ namespace teamtalk {
     class VoiceLogger : public TimerListener
     {
     public:
-        VoiceLogger(VoiceLogListener* listener);
+        explicit VoiceLogger(VoiceLogListener* listener);
         ~VoiceLogger() override;
 
         int TimerEvent(uint32_t timer_event_id, long userdata) override;

@@ -34,14 +34,12 @@
 #include <TeamTalkSrv.h>
 
 #include <ace/ACE.h>
-#include <ace/OS_Memory.h>
 #include <ace/OS_NS_Thread.h>
 #include <ace/OS_NS_string.h>
 #include <ace/Reactor.h>
 #include <ace/SSL/SSL_Context.h>
 #include <ace/Select_Reactor.h>
 
-#include <csignal>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -63,9 +61,8 @@ struct ServerInstance
     int udp_thread, timer_thread;
     int tcp_thread{-1};
 
-    ServerInstance(bool spawn_thread)
-        : tcpReactor(&selectReactor)
-         
+    explicit ServerInstance(bool spawn_thread)
+        : tcpReactor(&selectReactor), udp_thread(ACE_Thread_Manager::instance()->spawn(EventLoop, &udpReactor))         
         {
             auto m = std::make_unique<ServerMonitor>();
             m->m_ttInst = this;
@@ -73,7 +70,6 @@ struct ServerInstance
             monitor = std::move(m);
             server = std::move(s);
 
-            udp_thread = ACE_Thread_Manager::instance()->spawn(EventLoop, &udpReactor);
             SyncReactor(udpReactor);
             if(spawn_thread)
             {
@@ -104,14 +100,12 @@ static ServerInstance* GetServerinst(TTSInstance* pInstance)
     wguard_t const g(servers_mutex);
 
     auto const i = threads.find(pInstance);
-    if(i != threads.end())
+    if((i != threads.end()) && (i->second != ACE_OS::thr_self()))
     {
-        if(i->second != ACE_OS::thr_self())
-        {
-            std::cerr << TEAMTALK_LIB_NAME << " server does not support multi threading. Thread " 
-                      << ACE_OS::thr_self() << " != " << i->second << std::endl;
-        }
+        std::cerr << TEAMTALK_LIB_NAME << " server does not support multi threading. Thread " 
+                  << ACE_OS::thr_self() << " != " << i->second << std::endl;
     }
+    
     threads[pInstance] = ACE_OS::thr_self();
 
     auto* pServer = static_cast<ServerInstance*>(pInstance);
@@ -532,7 +526,7 @@ TEAMTALKDLL_API TTBOOL TTS_RegisterUserConnectedCallback(IN TTSInstance* lpTTSIn
     if(ttInst == nullptr)
         return FALSE;
 
-    if(bEnable != 0)
+    if (bEnable != FALSE)
         ttInst->monitor->m_userconnected[lpUserData] = lpCallback;
     else
         ttInst->monitor->m_userconnected.erase(lpUserData);
@@ -548,7 +542,7 @@ TEAMTALKDLL_API TTBOOL TTS_RegisterUserLoggedInCallback(IN TTSInstance* lpTTSIns
     if(ttInst == nullptr)
         return FALSE;
 
-    if(bEnable != 0)
+    if (bEnable != FALSE)
         ttInst->monitor->m_userloggedin[lpUserData] = lpCallback;
     else
         ttInst->monitor->m_userloggedin.erase(lpUserData);

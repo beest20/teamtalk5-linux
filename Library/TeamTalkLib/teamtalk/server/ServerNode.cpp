@@ -26,14 +26,14 @@
 #include "DesktopCache.h"
 #include "TeamTalkDefs.h"
 
+#include "myace/MyACE.h"
 #include "myace/MyINet.h"
 #include "mystd/MyStd.h"
 #include "teamtalk/CodecCommon.h"
 
-#include <ace/FILE_IO.h>
 #include <ace/FILE_Addr.h>
 #include <ace/FILE_Connector.h>
-#include <ace/OS.h>
+#include <ace/FILE_IO.h>
 
 #include <algorithm>
 #include <array>
@@ -348,7 +348,7 @@ ErrorMsg ServerNode::UserBeginFileTransfer(FileTransfer& transfer,
     if(!chan)
         return ErrorMsg(TT_CMDERR_CHANNEL_NOT_FOUND);
 
-    if(transfer.inbound && (chan->FileExists(transfer.filename)))
+    if(transfer.inbound && chan->FileExists(transfer.filename))
         return ErrorMsg(TT_CMDERR_FILE_ALREADY_EXISTS);
 
     // don't hold lock while creating file. It could be slow operation
@@ -3245,7 +3245,7 @@ ErrorMsg ServerNode::UserOpDeOp(int userid, int channelid,
 
         return ErrorMsg(TT_CMDERR_SUCCESS);
     }
-    if(!oppasswd.empty() != 0u)
+    if (!oppasswd.empty())
         return ErrorMsg(TT_CMDERR_INCORRECT_OP_PASSWORD);
     return ErrorMsg(TT_CMDERR_NOT_AUTHORIZED);
 }
@@ -3495,7 +3495,7 @@ ErrorMsg ServerNode::UserListServerBans(int userid, int chanid, int index, int c
         m_srvguard->GetUserBans(*user, bans);
     }
 
-    for(;index<static_cast<int>(bans.size()) && count > 0;++index, --count)
+    for(;std::cmp_less(index, bans.size()) && count > 0;++index, --count)
     {
         user->DoShowBan(bans[index]);
     }

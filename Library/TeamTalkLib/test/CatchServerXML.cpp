@@ -24,17 +24,19 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "bin/ttsrv/ServerXML.h"
-#include "codec/OpusEncoder.h" // OPUS_APPLICATION_AUDIO/OPUS_APPLICATION_VOIP
-#include "myace/MyACE.h"
+#include "codec/OpusEncoder.h" // NOLINT(misc-include-cleaner) OPUS_APPLICATION_AUDIO/OPUS_APPLICATION_VOIP
 
-#include <array>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 #if defined(WIN32)
+#include <array>
+#include <Windows.h>
 #undef CreateFile
 #endif
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,non-pod-global-static,readability-function-cognitive-complexity)
 
 using namespace teamtalk;
 
@@ -54,7 +56,7 @@ namespace {
     {
         std::remove(path.c_str());
     }
-}
+} // namespace
 
 TEST_CASE("ServerXML Channels Write/Read")
 {
@@ -209,7 +211,7 @@ TEST_CASE("ServerXML Channels Write/Read")
         auto& child2Read = readChannels[3];
         REQUIRE(child2Read.parentid == 1);
         REQUIRE(child2Read.name == TTEXT("Sub Channel 2"));
-        REQUIRE(child2Read.passwd == TTEXT(""));
+        REQUIRE(child2Read.passwd.empty());
         REQUIRE(child2Read.audiocodec.codec == CODEC_NO_CODEC);
     }
 
@@ -458,10 +460,10 @@ TEST_CASE("ServerXML Bind-IP Write/Read")
         REQUIRE(xml.CreateFile(xmlFile));
 
         std::vector<std::string> ips;
-        ips.push_back("192.168.1.1");
-        ips.push_back("10.0.0.1");
-        ips.push_back("::1");
-        ips.push_back("2001:db8::1");
+        ips.emplace_back("192.168.1.1");
+        ips.emplace_back("10.0.0.1");
+        ips.emplace_back("::1");
+        ips.emplace_back("2001:db8::1");
 
         REQUIRE(xml.SetBindIPs(ips));
         REQUIRE(xml.SaveFile());
@@ -484,7 +486,7 @@ TEST_CASE("ServerXML Bind-IP Write/Read")
         REQUIRE(xml.CreateFile(xmlFile));
 
         std::vector<std::string> singleIp;
-        singleIp.push_back("0.0.0.0");
+        singleIp.emplace_back("0.0.0.0");
         REQUIRE(xml.SetBindIPs(singleIp));
         REQUIRE(xml.SaveFile());
     }
@@ -620,3 +622,5 @@ TEST_CASE("ServerXML WebLogin Write/Read")
 
     RemoveFile(xmlFile);
 }
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,non-pod-global-static,readability-function-cognitive-complexity)

@@ -25,10 +25,11 @@
 
 #include "TTAssert.h"
 #include "TeamTalkDefs.h"
-#include "mystd/MyStd.h"
 #include "myace/MyINet.h"
+#include "mystd/MyStd.h"
 
 #include <array>
+#include <cctype>
 #include <ctime>
 
 namespace teamtalk {
@@ -166,7 +167,7 @@ namespace teamtalk {
         if((val).length() == 0) return false;                    \
         if((val)[0] == '-') i++;                                 \
         for(;i<(val).length();i++)                               \
-            if(ACE_OS::ace_isdigit((val)[i]) == 0) return false; \
+            if (std::isdigit((val)[i]) == 0) return false; \
     } while(0)
 
 #define UINT_OR_RET(val)                                       \
@@ -174,7 +175,7 @@ namespace teamtalk {
         size_t i = 0;                                          \
         if((val).length() == 0) return false;                    \
         for(;i<(val).length();i++)                               \
-            if(ACE_OS::ace_isdigit((val)[i]) == 0) return false; \
+            if (std::isdigit((val)[i]) == 0) return false; \
     } while(0)
 
     bool GetProperty(const mstrings_t& properties, 
@@ -275,8 +276,7 @@ namespace teamtalk {
         if(!GetProperty(properties, prop, codec_type) || codec_type.empty())
             return false;
 
-        codec.codec = static_cast<Codec>(codec_type[0]);
-        switch(codec.codec)
+        switch(codec_type[0])
         {
         case CODEC_NO_CODEC :
             return true;
@@ -289,6 +289,7 @@ namespace teamtalk {
             codec.speex.quality = codec_type[2];
             codec.speex.frames_per_packet = codec_type[3];
             codec.speex.sim_stereo = (codec_type[4] != 0);
+            codec.codec = CODEC_SPEEX;
             return true;
         case CODEC_SPEEX_VBR :
             if(codec_type.size() < 8)
@@ -302,6 +303,7 @@ namespace teamtalk {
             codec.speex_vbr.dtx = (codec_type[5] != 0);
             codec.speex_vbr.frames_per_packet = codec_type[6];
             codec.speex_vbr.sim_stereo = (codec_type[7] != 0);
+            codec.codec = CODEC_SPEEX_VBR;
             return true;
         case CODEC_OPUS :
             if(codec_type.size() < 11)
@@ -320,11 +322,11 @@ namespace teamtalk {
                 codec.opus.frames_per_packet = codec_type[11];
             else
                 codec.opus.frames_per_packet = 1;
+            codec.codec = CODEC_OPUS;
             return true;
-        case CODEC_WEBM_VP8 :
-            break;
+        default :
+            return false;
         }
-        return false;
     }
 
     bool GetProperty(const mstrings_t& properties, const tstring& prop, 

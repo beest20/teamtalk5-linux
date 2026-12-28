@@ -33,13 +33,16 @@
 
 #include <ace/SOCK_Acceptor.h>
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <system_error>
 #include <thread>
+#include <utility>
 
-// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers)
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,non-pod-global-static,readability-function-cognitive-complexity)
 
 TEST_CASE( "Init TT", "" )
 {
@@ -233,6 +236,99 @@ TEST_CASE( "AudioMuxerToFile" )
     REQUIRE(TT_EnableVoiceTransmission(txclient, false));
 
     REQUIRE(TT_StopRecordingMuxedAudioFile(rxclient));
+}
+
+TEST_CASE("AudioMuxerAndUserStorageIgnoreOutputMute")
+{
+    auto txclient = InitTeamTalk();
+    auto rxclient = InitTeamTalk();
+
+    REQUIRE(InitSound(txclient));
+    REQUIRE(Connect(txclient));
+    REQUIRE(Login(txclient, TTEXT("TxClient")));
+    REQUIRE(JoinRoot(txclient));
+    int const txuserid = TT_GetMyUserID(txclient);
+
+    REQUIRE(InitSound(rxclient));
+    REQUIRE(Connect(rxclient));
+    REQUIRE(Login(rxclient, TTEXT("RxClient")));
+    REQUIRE(JoinRoot(rxclient));
+
+    REQUIRE(TT_SetSoundOutputMute(rxclient, TRUE));
+
+    std::error_code ec;
+    std::filesystem::path const curdir = std::filesystem::current_path(ec);
+    std::filesystem::path const muxfile = curdir / TTEXT("MyMutedMuxFile.wav");
+    std::filesystem::path const storagedir = curdir / TTEXT("muted_user_storage");
+    std::filesystem::remove(muxfile, ec);
+    std::filesystem::remove_all(storagedir, ec);
+    std::filesystem::create_directories(storagedir, ec);
+    REQUIRE(!ec);
+    REQUIRE(std::filesystem::is_directory(storagedir, ec));
+
+    Channel chan;
+    REQUIRE(TT_GetChannel(rxclient, TT_GetMyChannelID(rxclient), &chan));
+    REQUIRE(TT_StartRecordingMuxedAudioFile(rxclient, &chan.audiocodec, muxfile.c_str(), AFF_WAVE_FORMAT));
+    REQUIRE(TT_SetUserMediaStorageDir(rxclient, txuserid, storagedir.c_str(), TTEXT(""), AFF_WAVE_FORMAT));
+
+    REQUIRE(TT_DBG_SetSoundInputTone(txclient, STREAMTYPE_VOICE, 500));
+    REQUIRE(TT_EnableVoiceTransmission(txclient, TRUE));
+
+    TTMessage msg = {};
+    REQUIRE(WaitForEvent(
+        rxclient,
+        CLIENTEVENT_USER_STATECHANGE,
+        [&](TTMessage ev) {
+            return ev.user.nUserID == txuserid && (ev.user.uUserState & USERSTATE_VOICE) == USERSTATE_VOICE;
+        },
+        &msg));
+    WaitForEvent(rxclient, CLIENTEVENT_NONE, 2000);
+    REQUIRE(TT_EnableVoiceTransmission(txclient, FALSE));
+
+    TTMessage finishedmsg = {};
+    REQUIRE(WaitForEvent(
+        rxclient,
+        CLIENTEVENT_USER_RECORD_MEDIAFILE,
+        [&](TTMessage ev) {
+            return ev.nSource == txuserid && ev.mediafileinfo.nStatus == MFS_FINISHED;
+        },
+        &finishedmsg,
+        15000));
+
+    REQUIRE(TT_StopRecordingMuxedAudioFile(rxclient));
+
+    auto assertNotSilentWav = [](const tstring& wavpath)
+    {
+        WavePCMFile wav;
+        REQUIRE(wav.OpenFile(wavpath, true));
+        REQUIRE(wav.GetChannels() > 0);
+        std::array<short, 1024> buf{};
+        long long total_samples = 0;
+        long long non_zero_samples = 0;
+        int max_abs = 0;
+        int nread = 0;
+        while ((nread = wav.ReadSamples(buf.data(), static_cast<int>(buf.size()) / wav.GetChannels())) > 0)
+        {
+            int const count = nread * wav.GetChannels();
+            total_samples += count;
+            for (int i = 0; i < count; ++i)
+            {
+                int const v = std::abs(static_cast<int>(buf[i]));
+                if (v > 0)
+                    ++non_zero_samples;
+                max_abs = std::max(v, max_abs);
+            }
+        }
+        REQUIRE(total_samples > 0);
+        REQUIRE(non_zero_samples > 0);
+        REQUIRE(max_abs > 100);
+    };
+
+    assertNotSilentWav(muxfile.native());
+    assertNotSilentWav(tstring(finishedmsg.mediafileinfo.szFileName));
+
+    std::filesystem::remove(muxfile, ec);
+    std::filesystem::remove_all(storagedir, ec);
 }
 
 static int GetAudioBlockSamplesSum(TTInstance* ttinst, int userid, StreamTypes sts)
@@ -857,7 +953,7 @@ TEST_CASE("TT_AEC")
     REQUIRE(Login(ttclient, TTEXT("TxClient")));
 
     // Only WASAPI supported by CWMAudioAEC
-    INT32 indev, outdev;
+    INT32 indev = 0, outdev = 0;
     REQUIRE(TT_GetDefaultSoundDevicesEx(SOUNDSYSTEM_WASAPI, &indev, &outdev));
 
     // Set sound effects prior to joining a channel results in CWMAudioAEC being enabled
@@ -872,7 +968,7 @@ TEST_CASE("TT_AEC")
     TTMessage msg;
     int cmdid = TT_DoJoinChannelByID(ttclient, chanid, TTEXT(""));
     REQUIRE(cmdid>0);
-    while(TT_GetMessage(ttclient, &msg, &waitms))
+    while(TT_GetMessage(ttclient, &msg, &waitms) != 0)
     {
         REQUIRE(msg.nClientEvent != CLIENTEVENT_INTERNAL_ERROR);
         if (msg.nClientEvent == CLIENTEVENT_CMD_PROCESSING && msg.bActive == FALSE)
@@ -881,8 +977,8 @@ TEST_CASE("TT_AEC")
 
     REQUIRE(TT_EnableAudioBlockEvent(ttclient, TT_LOCAL_USERID, STREAMTYPE_VOICE, TRUE));
     int abCount = 20;
-    AudioBlock* ab;
-    while (abCount--)
+    AudioBlock* ab = nullptr;
+    while ((abCount--) != 0)
     {
         REQUIRE(WaitForEvent(ttclient, CLIENTEVENT_USER_AUDIOBLOCK, msg));
         ab = TT_AcquireUserAudioBlock(ttclient, STREAMTYPE_VOICE, TT_LOCAL_USERID);
@@ -896,7 +992,7 @@ TEST_CASE("TT_AEC")
     effects.bEnableEchoCancellation = FALSE;
     REQUIRE(TT_SetSoundDeviceEffects(ttclient, &effects));
     REQUIRE(TT_EnableAudioBlockEvent(ttclient, TT_LOCAL_USERID, STREAMTYPE_VOICE, FALSE));
-    while (ab = TT_AcquireUserAudioBlock(ttclient, STREAMTYPE_VOICE, TT_LOCAL_USERID))
+    while ((ab = TT_AcquireUserAudioBlock(ttclient, STREAMTYPE_VOICE, TT_LOCAL_USERID)) != nullptr)
         TT_ReleaseUserAudioBlock(ttclient, ab);
 
     // Test that we can also only run with AGC and NS
@@ -906,7 +1002,7 @@ TEST_CASE("TT_AEC")
     REQUIRE(InitSound(ttclient, DUPLEX, indev, outdev));
     cmdid = TT_DoJoinChannelByID(ttclient, chanid, TTEXT(""));
     REQUIRE(cmdid>0);
-    while(TT_GetMessage(ttclient, &msg, &waitms))
+    while(TT_GetMessage(ttclient, &msg, &waitms) != 0)
     {
         REQUIRE(msg.nClientEvent != CLIENTEVENT_INTERNAL_ERROR);
         if (msg.nClientEvent == CLIENTEVENT_CMD_PROCESSING && msg.bActive == FALSE)
@@ -916,7 +1012,7 @@ TEST_CASE("TT_AEC")
     REQUIRE(TT_EnableAudioBlockEvent(ttclient, TT_LOCAL_USERID, STREAMTYPE_VOICE, TRUE));
 
     abCount = 20;
-    while (abCount--)
+    while ((abCount--) != 0)
     {
         REQUIRE(WaitForEvent(ttclient, CLIENTEVENT_USER_AUDIOBLOCK, msg));
         ab = TT_AcquireUserAudioBlock(ttclient, STREAMTYPE_VOICE, TT_LOCAL_USERID);
@@ -1446,6 +1542,10 @@ TEST_CASE("InjectAudio")
 
     REQUIRE(WaitForCmdSuccess(ttclient, TT_DoSubscribe(ttclient, TT_GetMyUserID(ttclient), SUBSCRIBE_VOICE)));
 
+    Channel rootchan;
+    REQUIRE(TT_GetChannel(ttclient, TT_GetRootChannelID(ttclient), &rootchan));
+    REQUIRE(rootchan.audiocodec.nCodec == OPUS_CODEC);
+
     int SAMPLERATE = 48000;
     int CHANNELS = 2;
     std::vector<short> buf(SAMPLERATE * CHANNELS);
@@ -1456,8 +1556,8 @@ TEST_CASE("InjectAudio")
     ab.lpRawAudio = buf.data();
     ab.nSamples = SAMPLERATE;
 
-    // 3 secs
-    int samples = SAMPLERATE * 3;
+    constexpr auto DURATION_SECS = 3;
+    int samples = SAMPLERATE * DURATION_SECS;
 
     do
     {
@@ -1467,7 +1567,7 @@ TEST_CASE("InjectAudio")
         do
         {
             REQUIRE(WaitForEvent(ttclient, CLIENTEVENT_AUDIOINPUT, msg));
-        } while (msg.audioinputprogress.uQueueMSec > 0);
+        } while (std::cmp_greater_equal(msg.audioinputprogress.uQueueMSec , rootchan.audiocodec.opus.nTxIntervalMSec));
 
     } while ((samples -= SAMPLERATE) > 0);
 }
@@ -1487,7 +1587,7 @@ TEST_CASE("InjectAudioInputGain")
     int const samples = PCM16_DURATION_SAMPLES(chan.audiocodec.opus.nTxIntervalMSec, chan.audiocodec.opus.nSampleRate) * N_FRAMES;
     std::vector<short> buffer(static_cast<size_t>(samples) * chan.audiocodec.opus.nChannels);
     media::AudioFrame frm(media::AudioFormat(chan.audiocodec.opus.nSampleRate, chan.audiocodec.opus.nChannels), buffer.data(), samples);
-    int const sampleindex = GenerateTone(frm, 0, 500);
+    REQUIRE(GenerateTone(frm, 0, 500) == samples);
 
     AudioBlock ab = {};
     ab.lpRawAudio = frm.input_buffer;
@@ -1499,10 +1599,10 @@ TEST_CASE("InjectAudioInputGain")
     REQUIRE(TT_EnableAudioBlockEvent(ttclient, TT_MUXED_USERID, STREAMTYPE_VOICE, TRUE));
     REQUIRE(TT_InsertAudioBlock(ttclient, &ab));
 
-    // wait for 'ab' to appear
+    // wait for 'ab' to appear with tone (none silense)
     int sumsamples_pregain = 0;
     while ((sumsamples_pregain = GetAudioBlockSamplesSum(ttclient, TT_MUXED_USERID, STREAMTYPE_VOICE)) == 0);
-    int recv_frames = 1;
+    int recv_frames = 1; // ignore previously received
     for (;recv_frames < N_FRAMES;++recv_frames)
         sumsamples_pregain += GetAudioBlockSamplesSum(ttclient, TT_MUXED_USERID, STREAMTYPE_VOICE);
 
@@ -2278,7 +2378,7 @@ TEST_CASE("SeekPrecision")
     REQUIRE(session > 0);
 
     TTMessage msg;
-    bool stop = false;
+    bool stop = false, paused = false;
     while (!stop)
     {
         REQUIRE(WaitForEvent(ttclient, CLIENTEVENT_LOCAL_MEDIAFILE, msg));
@@ -2286,10 +2386,11 @@ TEST_CASE("SeekPrecision")
         {
         case MFS_PLAYING :
             // std::cout << "Playing at " << msg.mediafileinfo.uElapsedMSec << std::endl;
-            if (msg.mediafileinfo.uElapsedMSec >= 2440)
+            if (msg.mediafileinfo.uElapsedMSec >= 2440 && !paused)
             {
                 mfp.bPaused = TRUE;
                 REQUIRE(TT_UpdateLocalPlayback(ttclient, session, &mfp));
+                paused = true;
             }
             break;
         case MFS_PAUSED :
@@ -2513,7 +2614,7 @@ TEST_CASE("TTPlayOpusOgg")
             started = true;
             break;
         case MFS_PLAYING :
-            if (!paused && msg.mediafileinfo.uElapsedMSec >= mfi.uDurationMSec / 2)
+            if (!paused && !mfp.bPaused && msg.mediafileinfo.uElapsedMSec >= mfi.uDurationMSec / 2)
             {
                 mfp.bPaused = TRUE;
                 REQUIRE(TT_UpdateLocalPlayback(ttclient, session, &mfp));
@@ -2578,13 +2679,13 @@ TEST_CASE("SSLBlocking_BUG")
     if (!TEAMTALK_KNOWN_BUGS)
         return;
 
-    ACE_SOCK_Acceptor acceptor(ACE_INET_Addr(u_short(0), "127.0.0.1"));
+    ACE_SOCK_Acceptor acceptor(ACE_INET_Addr(static_cast<u_short>(0), "127.0.0.1"));
     ACE_INET_Addr bindd;
     REQUIRE(acceptor.get_local_addr(bindd) == 0);
     u_short port = bindd.get_port_number();
 
     TTInstPtr ttclient(TT_InitTeamTalkPoll());
-    auto threadfunc = [&]()
+    auto threadfunc = [&]
     {
         Connect(ttclient, TTEXT("127.0.0.1"), port, 10333, TRUE);
     };
@@ -2597,4 +2698,39 @@ TEST_CASE("SSLBlocking_BUG")
     TT_CloseTeamTalk(ttclient);
 }
 
-// NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
+#if defined(WIN32)
+TEST_CASE("WindowsSendDesktopWindowFromHWND")
+{
+    auto txclient = InitTeamTalk();
+    REQUIRE(txclient);
+
+    REQUIRE(TT_SendDesktopWindowFromHWND(txclient, nullptr, BMP_NONE, DESKTOPPROTOCOL_ZLIB_1) == -1);
+
+    REQUIRE(Connect(txclient));
+    REQUIRE(Login(txclient, TTEXT("DesktopTx")));
+    REQUIRE(JoinRoot(txclient));
+
+    HWND desktop_wnd = TT_Windows_GetDesktopHWND();
+    REQUIRE(desktop_wnd != nullptr);
+    REQUIRE(TT_SendDesktopWindowFromHWND(txclient, desktop_wnd, BMP_NONE, DESKTOPPROTOCOL_ZLIB_1) > 0);
+    REQUIRE(TT_CloseDesktopWindow(txclient));
+
+    // Also verify a window positioned at negative virtual-screen coordinates
+    // (as on a secondary monitor placed to the left of or above primary)
+    HWND test_wnd = ::CreateWindowExW(0, L"STATIC", L"TeamTalkSecondaryMonitorTest",
+                                      WS_POPUP, -40, 20, 120, 80,
+                                      nullptr, nullptr, nullptr, nullptr);
+    REQUIRE(test_wnd != nullptr);
+    ShareWindow sw = {};
+    REQUIRE(TT_Windows_GetWindow(test_wnd, &sw));
+    REQUIRE(sw.nWndX == -40);
+    REQUIRE(sw.nWndY == 20);
+    REQUIRE(sw.nWidth == 120);
+    REQUIRE(sw.nHeight == 80);
+    REQUIRE(TT_SendDesktopWindowFromHWND(txclient, test_wnd, BMP_NONE, DESKTOPPROTOCOL_ZLIB_1) > 0);
+    REQUIRE(TT_CloseDesktopWindow(txclient));
+    REQUIRE(::DestroyWindow(test_wnd) != FALSE);
+}
+#endif
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,non-pod-global-static,readability-function-cognitive-complexity)

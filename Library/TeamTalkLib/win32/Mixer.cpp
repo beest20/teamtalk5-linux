@@ -22,11 +22,8 @@
  */
 
 #include "Mixer.h"
-#include "mystd/MyStd.h"
 
-#include <tchar.h>
-#include <windows.h>
-#include <mmsystem.h>
+#include <Windows.h> // NOLINT(misc-include-cleaner)
 
 #include <cstring>
 #include <utility>
@@ -42,7 +39,7 @@ bool MixerWaveOut(int nWaveDeviceID, int mixerMask, InOutValue &inoutValue)
     if (res != MMSYSERR_NOERROR)
         return false;
 
-    auto hMixer = reinterpret_cast<HMIXEROBJ>(hTmpMixer);
+    auto *hMixer = reinterpret_cast<HMIXEROBJ>(hTmpMixer);
 
     MIXERLINE ml = {};
     ml.cbStruct = sizeof(MIXERLINE);
@@ -153,7 +150,7 @@ bool MixerWaveIn(int nWaveDeviceID, int mixerMask, InOutValue &inoutValue)
     if (res != MMSYSERR_NOERROR)
         return false;
 
-    auto hMixer = reinterpret_cast<HMIXEROBJ>(hTmpMixer);
+    auto *hMixer = reinterpret_cast<HMIXEROBJ>(hTmpMixer);
 
     MIXERLINE ml = {};
     ml.cbStruct = sizeof(MIXERLINE);

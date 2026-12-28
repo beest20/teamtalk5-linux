@@ -43,6 +43,7 @@
 #include "avstream/SoundSystem.h"
 #include "avstream/VideoCapture.h"
 #include "codec/MediaUtil.h"
+#include "mystd/MyQueue.h"
 #include "mystd/MyStd.h"
 #include "teamtalk/Commands.h"
 #include "teamtalk/Common.h"
@@ -52,10 +53,7 @@
 #include "teamtalk/StreamHandler.h"
 
 #include <ace/INET_Addr.h>
-#include <ace/Message_Block.h>
 #include <ace/Message_Queue.h>
-#include <ace/Synch.h>
-#include <ace/Synch_Traits.h>
 #include <ace/Time_Value.h>
 #if defined(ENABLE_ENCRYPTION)
 #include <ace/SSL/SSL_Context.h>
@@ -66,6 +64,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <vector>
 
@@ -118,7 +117,7 @@ namespace teamtalk {
         CLIENT_AUTHORIZED                = 0x00008000,
 
         CLIENT_STREAM_AUDIOFILE          = 0x00010000,
-        CLIENT_STREAM_VIDEOFILE          = 0x00020000
+        CLIENT_STREAM_VIDEOFILE          = 0x00020000,
     };
 
     using ClientFlags = uint32_t;
@@ -180,7 +179,7 @@ namespace teamtalk {
         , public FileTransferListener
     {
     public:
-        ClientNode(const tstring& version, ClientListener* listener);
+        ClientNode(tstring version, ClientListener* listener);
         ~ClientNode() override;
 
 #if defined(_DEBUG)
@@ -291,8 +290,8 @@ namespace teamtalk {
         bool OpenVideoCaptureSession(const VideoCodec& codec);
         void CloseVideoCaptureSession();
 
-        //returns VideoFrame* in ACE_Message_Block*
-        ACE_Message_Block* AcquireVideoCaptureFrame();
+        //returns VideoFrame in MsgBlock
+        std::unique_ptr<MsgBlock> AcquireVideoCaptureFrame();
 
         //desktop sharing
         //returns -1 on error, 0 no changes, >0 num packets
@@ -347,11 +346,11 @@ namespace teamtalk {
                                    const media::AudioFrame& org_frame);
         
         //Video encoder - separate thread
-        bool EncodedVideoCaptureFrame(ACE_Message_Block* org_frame,
+        void EncodedVideoCaptureFrame(msgblock_t org_frame,
                                       const char* enc_data, int enc_len,
                                       uint32_t packet_no,
                                       uint32_t timestamp);
-        bool EncodedVideoFileFrame(ACE_Message_Block* org_frame,
+        void EncodedVideoFileFrame(msgblock_t org_frame,
                                    const char* enc_data, int enc_len,
                                    uint32_t packet_no,
                                    uint32_t timestamp);
@@ -366,24 +365,24 @@ namespace teamtalk {
         soundsystem::SoundDeviceFeatures GetDuplexFeatures() override;
 
         //VideoCapture listener - separate thread
-        bool VideoCaptureRGB32Callback(media::VideoFrame& video_frame,
-                                       ACE_Message_Block* mb_video);
-        bool VideoCaptureEncodeCallback(media::VideoFrame& video_frame,
-                                        ACE_Message_Block* mb_video);
-        bool VideoCaptureDualCallback(media::VideoFrame& video_frame,
-                                      ACE_Message_Block* mb_video);
+        void VideoCaptureRGB32Callback(media::VideoFrame& video_frame,
+                                       msgblock_t mb_video);
+        void VideoCaptureEncodeCallback(media::VideoFrame& video_frame,
+                                        msgblock_t mb_video);
+        void VideoCaptureDualCallback(media::VideoFrame& video_frame,
+                                      msgblock_t mb_video);
 
         //Media stream listener - separate thread
-        bool MediaStreamVideoCallback(media::VideoFrame& video_frame,
-                                      ACE_Message_Block* mb_video);
-        bool MediaStreamAudioCallback(media::AudioFrame& audio_frame,
-                                      ACE_Message_Block* mb_audio);
+        void MediaStreamVideoCallback(media::VideoFrame& video_frame,
+                                      msgblock_t mb_video);
+        void MediaStreamAudioCallback(media::AudioFrame& audio_frame,
+                                      msgblock_t mb_audio);
         void MediaStreamStatusCallback(const MediaFileProp& mfp,
                                        MediaStreamStatus status);
 
         // AudioInputStreamer listener - separate thread
-        bool AudioInputCallback(media::AudioFrame& audio_frame,
-                                ACE_Message_Block* mb_audio);
+        void AudioInputCallback(media::AudioFrame& audio_frame,
+                                msgblock_t mb_audio);
         void AudioInputStatusCallback(const AudioInputStatus& ais);
 
         // AudioMuxer callback - separate thread
@@ -404,7 +403,7 @@ namespace teamtalk {
                             const ACE_INET_Addr& addr) override;
         void SendPackets() override; //send packets - reactor thread
 
-        bool QueuePacket(FieldPacket* packet) override;
+        bool QueuePacket(packet_ptr_t packet) override;
 
         //Send packet to address
         int SendPacket(const FieldPacket& packet, const ACE_INET_Addr& addr);
@@ -502,7 +501,7 @@ namespace teamtalk {
         void CloseAudioCapture();
         void QueueAudioCapture(media::AudioFrame& audframe);
         void QueueVoiceFrame(media::AudioFrame& audframe,
-                             ACE_Message_Block* mb_audio = nullptr);
+                             msgblock_t mb_audio = nullptr);
 
         void SendVoicePacket(const VoicePacket& packet);
         void SendAudioFilePacket(const AudioFilePacket& packet);
@@ -521,6 +520,7 @@ namespace teamtalk {
         void ReceivedDesktopInputAckPacket(const DesktopInputAckPacket& ack_pkt);
         void CloseDesktopSession(bool stop_nak_timer);
 
+        void SetStreamMuxer(audiomuxer_t muxer);
         void ResetAudioPlayers();
 
         // shared sound system instance
@@ -536,6 +536,7 @@ namespace teamtalk {
         // muxed audio into files
         ChannelAudioMuxer m_channelrecord;
         // muxed audio into stream
+        std::mutex m_audiomuxer_stream_mtx;
         audiomuxer_t m_audiomuxer_stream;
         //TCP connector
         connector_t m_connector;
@@ -588,7 +589,7 @@ namespace teamtalk {
         //encode video from video capture
         vidcap::videocapture_t m_vidcap;
         VideoThread m_vidcap_thread;
-        ACE_Message_Queue<ACE_MT_SYNCH> m_local_vidcapframes; //local RGB32 video frames
+        MsgQueue m_local_vidcapframes; //local RGB32 video frames
         uint8_t m_vidcap_stream_id = 0; //0 means not used
 
         //media streamer to channels

@@ -26,14 +26,13 @@
 
 #include "mystd/MyStd.h"
 
-#include <ace/OS.h>
 #include <netfw.h>
 
 class WinFirewall
 {
 public:
     WinFirewall(const WinFirewall&) = delete;
-    WinFirewall(bool acquire_admin);
+    explicit WinFirewall(bool acquire_admin);
     ~WinFirewall();
 
     static bool HasUAE();

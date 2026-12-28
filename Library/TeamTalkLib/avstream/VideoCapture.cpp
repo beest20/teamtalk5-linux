@@ -27,7 +27,7 @@ using namespace vidcap;
 
 #if defined(ENABLE_MEDIAFOUNDATION)
 #include "MFCapture.h"
-typedef MFCapture videocapturedevice_t;
+using videocapturedevice_t = MFCapture;
 
 #elif defined(ENABLE_LIBVIDCAP)
 #include "LibVidCap.h"
@@ -40,6 +40,10 @@ using videocapturedevice_t = vidcap::AVFCapture;
 #elif defined(ENABLE_V4L2)
 #include "V4L2Capture.h"
 using videocapturedevice_t = V4L2Capture;
+
+#elif defined(ENABLE_ANDROID_VIDEO)
+#include "AndroidVideoCapture.h"
+using videocapturedevice_t = vidcap::AndroidVideoCapture;
 
 #else
 

@@ -26,7 +26,6 @@
 
 #include "Convert.h"
 #include "TTClientMsg.h"
-
 #include "avstream/MediaStreamer.h"
 #include "avstream/SoundLoopback.h"
 #include "avstream/SoundSystem.h"
@@ -34,7 +33,7 @@
 #include "avstream/VideoCapture.h"
 #include "codec/MediaUtil.h"
 #include "codec/WaveFile.h"
-#include "myace/MyACE.h"
+#include "license/Trial.h"
 #include "teamtalk/Channel.h"
 #include "teamtalk/Commands.h"
 #include "teamtalk/Common.h"
@@ -48,8 +47,6 @@
 #include "teamtalk/client/ClientUser.h"
 #include "teamtalk/client/DesktopShare.h"
 
-#include "license/Trial.h"
-
 #include <ace/Init_ACE.h>
 
 #if defined(WIN32)
@@ -58,9 +55,8 @@
 #include "win32/Mixer.h"
 #include "win32/WinFirewall.h"
 
-#include <mmdeviceapi.h>
 
-HINSTANCE hInstance = NULL;
+static HINSTANCE hInstance = nullptr;
 
 #elif defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -117,14 +113,14 @@ struct ClientInstance
     std::unique_ptr<TTMsgQueue> eventhandler;
     clientnode_t clientnode;
     std::mutex mutex_video;
-    using video_frames_t = std::map<VideoFrame*, ACE_Message_Block*>;
+    using video_frames_t = std::map<VideoFrame*, std::unique_ptr<MsgBlock>>;
     video_frames_t video_frames;
 
-    VideoFrame* PushVideoFrame(ACE_Message_Block* mb)
+    VideoFrame* PushVideoFrame(std::unique_ptr<MsgBlock> mb)
     {
         auto vid_frame = std::make_unique<VideoFrame>();
         std::scoped_lock const g(mutex_video);
-        video_frames[vid_frame.get()] = mb;
+        video_frames[vid_frame.get()] = std::move(mb);
         return vid_frame.release(); // NOLINT(bugprone-unused-return-value)
     }
     bool RemoveVideoFrame(VideoFrame* vid_frame)
@@ -134,7 +130,6 @@ struct ClientInstance
         TTASSERT(ii != video_frames.end());
         if(ii != video_frames.end())
         {
-            ii->second->release();
             delete ii->first;
             video_frames.erase(ii);
             return true;
@@ -143,18 +138,17 @@ struct ClientInstance
     }
 
     std::mutex mutex_desktop;
-    using desktopwindows_t = std::map<DesktopWindow*, ACE_Message_Block*>;
+    using desktopwindows_t = std::map<DesktopWindow*, std::unique_ptr<MsgBlock>>;
     desktopwindows_t desktop_windows;
     DesktopWindow* PushDesktopWindow(int buf_size)
     {
-        auto mb = std::make_unique<ACE_Message_Block>(sizeof(DesktopWindow) + buf_size);
-        auto* wnd_frame = reinterpret_cast<DesktopWindow*>(mb->rd_ptr());
-        wnd_frame->frameBuffer = mb->rd_ptr() + sizeof(DesktopWindow);
+        auto mb = std::make_unique<MsgBlock>(sizeof(DesktopWindow) + buf_size);
+        auto* wnd_frame = reinterpret_cast<DesktopWindow*>(mb->RdPtr());
+        wnd_frame->frameBuffer = mb->RdPtr() + sizeof(DesktopWindow);
         wnd_frame->nFrameBufferSize = buf_size;
 
         std::scoped_lock const g(mutex_desktop);
-        desktop_windows[wnd_frame] = mb.get();
-        mb.release(); // NOLINT(bugprone-unused-return-value)
+        desktop_windows[wnd_frame] = std::move(mb);
         return wnd_frame;
     }
 
@@ -164,7 +158,6 @@ struct ClientInstance
         auto const ii = desktop_windows.find(desktop_wnd);
         if(ii != desktop_windows.end())
         {
-            ii->second->release();
             desktop_windows.erase(ii);
             return true;
         }
@@ -172,14 +165,14 @@ struct ClientInstance
     }
 
     std::mutex mutex_audblocks;
-    using audio_blocks_t = std::map<AudioBlock*, ACE_Message_Block*>;
+    using audio_blocks_t = std::map<AudioBlock*, std::unique_ptr<MsgBlock>>;
     audio_blocks_t audio_blocks;
 
-    AudioBlock* PushAudioBlock(ACE_Message_Block* mb)
+    AudioBlock* PushAudioBlock(std::unique_ptr<MsgBlock> mb)
     {
         auto audblock = std::make_unique<AudioBlock>();
         std::scoped_lock const g(mutex_audblocks);
-        audio_blocks[audblock.get()] = mb;
+        audio_blocks[audblock.get()] = std::move(mb);
         return audblock.release(); // NOLINT(bugprone-unused-return-value)
     }
 
@@ -190,7 +183,6 @@ struct ClientInstance
         TTASSERT(ii != audio_blocks.end());
         if(ii != audio_blocks.end())
         {
-            ii->second->release();
             delete ii->first;
             audio_blocks.erase(ii);
             return true;
@@ -198,7 +190,7 @@ struct ClientInstance
         return false;
     }
 
-    ClientInstance(std::unique_ptr<TTMsgQueue> eh) : eventhandler(std::move(eh))
+    explicit ClientInstance(std::unique_ptr<TTMsgQueue> eh) : eventhandler(std::move(eh))
     {
         MYTRACE(TTEXT("ClientInstance() - %p\n"), this);
 
@@ -221,7 +213,7 @@ struct ClientInstance
         clientnode = std::make_shared<ClientNode>(Utf8ToUnicode(TEAMTALK_VERSION), eventhandler.get());
 
 #if defined(WIN32)
-        RegisterAudioDeviceChange(eventhandler.get(), std::bind(&TTMsgQueue::AudioDeviceChange, eventhandler.get(), _1, _2, _3), true);
+        RegisterAudioDeviceChange(eventhandler.get(), [capture0 = eventhandler.get()](auto && PH1, auto && PH2, auto && PH3) { capture0->AudioDeviceChange(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2), std::forward<decltype(PH3)>(PH3)); }, true);
 #endif
         
 #if defined(ENABLE_MINIDUMP)
@@ -246,8 +238,8 @@ struct ClientInstance
                      TTEXT("ERROR: Leaking %d AudioBlock structs\n"), static_cast<int>(audio_blocks.size()));
 
 #if defined(WIN32)
-        auto eh = eventhandler.get();
-        RegisterAudioDeviceChange(eh, std::bind(&TTMsgQueue::AudioDeviceChange, eh, _1, _2, _3), false);
+        auto *eh = eventhandler.get();
+        RegisterAudioDeviceChange(eh, [eh](auto && PH1, auto && PH2, auto && PH3) { eh->AudioDeviceChange(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2), std::forward<decltype(PH3)>(PH3)); }, false);
 #endif
         MYTRACE(TTEXT("~ClientInstance() - %p\n"), this);
     }
@@ -264,9 +256,9 @@ static std::mutex soundloops_mutex;
 static soundloops_t soundloops;
 
 #if defined(WIN32)
-BOOL APIENTRY DllMain(HANDLE hModule,
+static BOOL APIENTRY DllMain(HANDLE hModule,
                       DWORD  ul_reason_for_call,
-                      VOID* lpReserved)
+                      VOID*  /*lpReserved*/)
 {
     int ret = 0;
     switch (ul_reason_for_call)
@@ -296,7 +288,7 @@ BOOL APIENTRY DllMain(HANDLE hModule,
     return TRUE;
 }
 
-void HOTKEY_USAGE(int num)
+static void HotkeyUsage(int num)
 {
     static int HOTKEY_USAGE_COUNT = 0;
 
@@ -374,7 +366,7 @@ TEAMTALKDLL_API TTInstance* TT_InitTeamTalk(IN HWND hWnd, IN UINT32 uMsg)
 
     LicenseCheck();
 
-    std::lock_guard<std::mutex> g(clients_mutex);
+    std::scoped_lock g(clients_mutex);
     clients.push_back(inst);
 
     return inst.get();
@@ -1154,7 +1146,7 @@ TEAMTALKDLL_API TTBOOL TT_PaintVideoFrame(IN HDC hDC,
                                           IN INT32 nDestHeight,
                                           IN VideoFrame* lpVideoFrame)
 {
-    if(!lpVideoFrame)
+    if(lpVideoFrame == nullptr)
         return FALSE;
 
     TTASSERT(RGB32_BYTES(lpVideoFrame->nWidth, lpVideoFrame->nHeight) == lpVideoFrame->nFrameBufferSize);
@@ -1194,7 +1186,7 @@ TEAMTALKDLL_API TTBOOL TT_PaintVideoFrameEx(IN HDC hDC,
                                             IN INT32 nSrcHeight,
                                             IN VideoFrame* lpVideoFrame)
 {
-    if(!lpVideoFrame ||
+    if((lpVideoFrame == nullptr) ||
        XSrc + nSrcWidth > lpVideoFrame->nWidth || 
        YSrc + nSrcHeight > lpVideoFrame->nHeight)
         return FALSE;
@@ -1235,7 +1227,7 @@ TEAMTALKDLL_API VideoFrame* TT_AcquireUserVideoCaptureFrame(IN TTInstance* lpTTI
     if (!inst)
         return nullptr;
 
-    ACE_Message_Block* mb = nullptr;
+    std::unique_ptr<MsgBlock> mb;
 
     if(nUserID == 0)
     {
@@ -1254,10 +1246,10 @@ TEAMTALKDLL_API VideoFrame* TT_AcquireUserVideoCaptureFrame(IN TTInstance* lpTTI
 
     if(mb != nullptr)
     {
-        VideoFrame* lpVideoFrame = inst->PushVideoFrame(mb);
+        auto* frm = VideoFrameFromMsgBlock(*mb);
+        VideoFrame* lpVideoFrame = inst->PushVideoFrame(std::move(mb));
         if(lpVideoFrame != nullptr)
         {
-            auto* frm = reinterpret_cast<media::VideoFrame*>(mb->rd_ptr());
             Convert(*frm, *lpVideoFrame);
             return lpVideoFrame;
         }
@@ -1837,13 +1829,13 @@ TEAMTALKDLL_API AudioBlock* TT_AcquireUserAudioBlock(IN TTInstance* lpTTInstance
     if (!inst)
         return nullptr;
 
-    ACE_Message_Block* mb = clientnode->GetAudioContainer().AcquireAudioFrame(nUserID, uStreamTypes);
+    auto mb = clientnode->GetAudioContainer().AcquireAudioFrame(nUserID, uStreamTypes);
     if (mb == nullptr)
         return nullptr;
 
-    media::AudioFrame const frm(mb);
+    media::AudioFrame const frm(mb.get());
     
-    AudioBlock* lpAudioBlock = inst->PushAudioBlock(mb);
+    AudioBlock* lpAudioBlock = inst->PushAudioBlock(std::move(mb));
     lpAudioBlock->nStreamID = frm.streamid;
     lpAudioBlock->nSampleRate = frm.inputfmt.samplerate;
     lpAudioBlock->nChannels = frm.inputfmt.channels;
@@ -1960,7 +1952,7 @@ TEAMTALKDLL_API TTBOOL TT_GetServerChannels(IN TTInstance* lpTTInstance,
     }
     else
     {
-        int const nMin = (std::cmp_less(*lpnHowMany ,result.size()))? *lpnHowMany : static_cast<INT32>(result.size());
+        int const nMin = std::cmp_less(*lpnHowMany ,result.size())? *lpnHowMany : static_cast<INT32>(result.size());
         *lpnHowMany = nMin;
         for(int i=0;i<nMin;i++)
             Convert(result[i], lpChannels[i]);
@@ -2286,14 +2278,14 @@ TEAMTALKDLL_API VideoFrame* TT_AcquireUserMediaVideoFrame(IN TTInstance* lpTTIns
     if (!user)
         return nullptr;
 
-    ACE_Message_Block* mb = user->GetVideoFileFrame(g);
+    auto mb = user->GetVideoFileFrame(g);
     if(mb == nullptr)
         return nullptr;
 
-    VideoFrame* lpVideoFrame = inst->PushVideoFrame(mb);
+    auto* frm = VideoFrameFromMsgBlock(*mb);
+    VideoFrame* lpVideoFrame = inst->PushVideoFrame(std::move(mb));
     if(lpVideoFrame != nullptr)
     {
-        auto* frm = reinterpret_cast<media::VideoFrame*>(mb->rd_ptr());
         Convert(*frm, *lpVideoFrame);
         return lpVideoFrame;
     }
@@ -2629,7 +2621,7 @@ TEAMTALKDLL_API INT32 TT_SendDesktopWindow(IN TTInstance* lpTTInstance,
     if(ConvertBitmap(*lpDesktopWindow, destBmpFmt, buf, tmp_buf) <= 0)
         return -1;
 
-    if(!tmp_buf.empty() != 0u)
+    if(static_cast<unsigned int>(!tmp_buf.empty()) != 0u)
         return clientnode->SendDesktopWindow(dst_session.GetWidth(),
                                              dst_session.GetHeight(),
                                              dst_session.GetRGBMode(),
@@ -2639,7 +2631,7 @@ TEAMTALKDLL_API INT32 TT_SendDesktopWindow(IN TTInstance* lpTTInstance,
                                          dst_session.GetHeight(),
                                          dst_session.GetRGBMode(),
                                          static_cast<teamtalk::DesktopProtocol>(lpDesktopWindow->nProtocol),
-                                         &buf[0], static_cast<int>(buf.size()));
+                                         buf.data(), static_cast<int>(buf.size()));
 }
 
 TEAMTALKDLL_API TTBOOL TT_CloseDesktopWindow(IN TTInstance* lpTTInstance)
@@ -2685,13 +2677,13 @@ struct CheckWindow
     int nIndex;
 };
 
-BOOL CALLBACK CheckWindowTitle( HWND hwnd, LPARAM lParam )
+static BOOL CALLBACK CheckWindowTitle( HWND hwnd, LPARAM lParam )
 {
-    if(!IsWindowVisible(hwnd))
+    if(IsWindowVisible(hwnd) == 0)
         return TRUE;
 
-    CheckWindow* lpWindow = reinterpret_cast<CheckWindow*>(lParam);
-    if(lpWindow->nIndex--)
+    auto* lpWindow = reinterpret_cast<CheckWindow*>(lParam);
+    if((lpWindow->nIndex--) != 0)
         return TRUE;
 
     lpWindow->hWnd = hwnd;
@@ -2702,26 +2694,24 @@ TEAMTALKDLL_API TTBOOL TT_Windows_GetDesktopWindowHWND(IN INT32 nIndex,
                                                        OUT HWND* lpHWnd)
 {
     CheckWindow wnd;
-    wnd.hWnd = 0;
+    wnd.hWnd = nullptr;
     wnd.nIndex = nIndex;
 
     EnumWindows(reinterpret_cast<WNDENUMPROC>(CheckWindowTitle), reinterpret_cast<LPARAM>(&wnd));
-    if(wnd.hWnd != 0)
-    {
-        if(lpHWnd)
-            *lpHWnd = wnd.hWnd;
-    }
-    return wnd.hWnd != 0;
+    if (wnd.hWnd != 0 && lpHWnd != nullptr)
+        *lpHWnd = wnd.hWnd;
+    
+    return static_cast<TTBOOL>(wnd.hWnd != nullptr);
 }
 
 TEAMTALKDLL_API TTBOOL TT_Windows_GetWindow(IN HWND hWnd,
                                             OUT ShareWindow* lpShareWindow)
 {
-    if(!lpShareWindow)
+    if(lpShareWindow == nullptr)
         return FALSE;
 
     RECT r;
-    if(::GetWindowRect(hWnd, &r))
+    if(::GetWindowRect(hWnd, &r) != 0)
     {
         lpShareWindow->hWnd = hWnd;
         GetWindowText(hWnd, lpShareWindow->szWindowTitle, TT_STRLEN);
@@ -2739,80 +2729,101 @@ TEAMTALKDLL_API INT32 TT_SendDesktopWindowFromHWND(IN TTInstance* lpTTInstance,
                                                    IN BitmapFormat nBitmapFormat,
                                                    IN DesktopProtocol nDesktopProtocol)
 {
-
     clientnode_t clientnode;
     GET_CLIENTNODE_RET(clientnode, lpTTInstance, FALSE);
 
-    int nX, nY, nX2, nY2;       // coordinates of rectangle to grab
-    int nWidth, nHeight;        // DIB width and height
-
-    RECT r;
-    if(!::GetWindowRect(hWnd, &r))
+    if (hWnd == nullptr)
         return -1;
 
-    nWidth = r.right - r.left;
-    nHeight = r.bottom - r.top;
-
-    if(nWidth <= 0 || nHeight <= 0)
-        return -1;
-
-    const tchar* szDriver = TTEXT("DISPLAY");
-    const tchar* szDeviceName = NULL;
-/*
-    HMONITOR hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
-    if(hMon)
+    RECT r = {};
+    if (hWnd == ::GetDesktopWindow())
     {
-        MONITORINFOEX moninfo;
-        moninfo.cbSize = sizeof(moninfo);
-        if(GetMonitorInfo(hMon, &moninfo))
+        int const vx = ::GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int const vy = ::GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int const vw = ::GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int const vh = ::GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vw > 0 && vh > 0)
         {
-            moninfo.cbSize = moninfo.cbSize;
-            szDeviceName = moninfo.szDevice;
+            r.left = vx;
+            r.top = vy;
+            r.right = vx + vw;
+            r.bottom = vy + vh;
+        }
+        else if (::GetWindowRect(hWnd, &r) == 0)
+        {
+            return -1;
         }
     }
-*/
-    HDC hDC = CreateDC(szDriver, szDeviceName, NULL, NULL);     
-    HDC hMemDC = ::CreateCompatibleDC(hDC);
-
-    nX = r.left;
-    nY = r.top;
-    nX2 = r.right;
-    nY2 = r.bottom;
-
-    HBITMAP hBitmap = ::CreateCompatibleBitmap(hDC, nWidth, nHeight);
-    HGDIOBJ hObj = ::SelectObject(hMemDC, hBitmap);
-    ::BitBlt(hMemDC, 0, 0, nWidth, nHeight, hDC, nX, nY, SRCCOPY);
-
-	BITMAPINFO bmpinfo;
-	ZeroMemory(&bmpinfo, sizeof(bmpinfo));
-	bmpinfo.bmiHeader.biSize = sizeof(bmpinfo.bmiHeader);
-	bmpinfo.bmiHeader.biBitCount = 0;
-
-    std::vector<char> buf;
-
-    int ret = ::GetDIBits(hMemDC, hBitmap, 0, 0, NULL, &bmpinfo, DIB_RGB_COLORS);
-    if(ret)
+    else if (::GetWindowRect(hWnd, &r) == 0)
     {
-        buf.resize(bmpinfo.bmiHeader.biSizeImage);
-
-        bmpinfo.bmiHeader.biCompression = 0;
-        bmpinfo.bmiHeader.biHeight *= -1;
-
-        ret = ::GetDIBits(hMemDC, hBitmap, 0, bmpinfo.bmiHeader.biHeight*-1, &buf[0], &bmpinfo, DIB_RGB_COLORS);
-        bmpinfo.bmiHeader.biHeight *= -1;
+        return -1;
     }
 
-    BOOL b = DeleteObject(hBitmap);
+    int const nX = r.left;
+    int const nY = r.top;
+    int const nWidth = r.right - r.left;
+    int const nHeight = r.bottom - r.top;
+
+    if (nWidth <= 0 || nHeight <= 0)
+        return -1;
+
+    // GetDC(nullptr) retrieves the virtual-screen DC spanning all monitors
+    // (including negative coordinates on secondary displays).
+    HDC hDC = ::GetDC(nullptr);
+    if (hDC == nullptr)
+        return -1;
+
+    HDC hMemDC = ::CreateCompatibleDC(hDC);
+    if (hMemDC == nullptr)
+    {
+        ::ReleaseDC(nullptr, hDC);
+        return -1;
+    }
+
+    HBITMAP hBitmap = ::CreateCompatibleBitmap(hDC, nWidth, nHeight);
+    if (hBitmap == nullptr)
+    {
+        ::DeleteDC(hMemDC);
+        ::ReleaseDC(nullptr, hDC);
+        return -1;
+    }
+
+    HGDIOBJ hObj = ::SelectObject(hMemDC, hBitmap);
+    BOOL const blt_ok = ::BitBlt(hMemDC, 0, 0, nWidth, nHeight, hDC, nX, nY, SRCCOPY);
+    ::SelectObject(hMemDC, hObj);
+
+    BITMAPINFO bmpinfo = {};
+    bmpinfo.bmiHeader.biSize = sizeof(bmpinfo.bmiHeader);
+    bmpinfo.bmiHeader.biBitCount = 0;
+
+    std::vector<char> buf;
+    int ret = 0;
+    if (blt_ok != FALSE)
+    {
+        ret = ::GetDIBits(hMemDC, hBitmap, 0, 0, nullptr, &bmpinfo, DIB_RGB_COLORS);
+        if (ret != 0)
+        {
+            buf.resize(bmpinfo.bmiHeader.biSizeImage);
+
+            bmpinfo.bmiHeader.biCompression = 0;
+            bmpinfo.bmiHeader.biHeight *= -1;
+
+            ret = ::GetDIBits(hMemDC, hBitmap, 0, bmpinfo.bmiHeader.biHeight * -1, buf.data(), &bmpinfo, DIB_RGB_COLORS);
+            bmpinfo.bmiHeader.biHeight *= -1;
+        }
+    }
+
+    BOOL b = ::DeleteObject(hBitmap);
     assert(b);
-    b = DeleteDC(hMemDC);
+    b = ::DeleteDC(hMemDC);
     assert(b);
-    b = DeleteDC(hDC);
-    assert(b);
-    if(!ret)
+    int const rel = ::ReleaseDC(nullptr, hDC);
+    assert(rel == 1);
+    if (blt_ok == FALSE || ret == 0)
         return -1;
 
     teamtalk::RGBMode bmp_mode = teamtalk::BMP_NONE;
-    const char* bmp_ptr = NULL;
+    const char* bmp_ptr = nullptr;
     int bmp_size = 0;
 
     vector<char> tmp_bmp_buf;
@@ -2833,8 +2844,8 @@ TEAMTALKDLL_API INT32 TT_SendDesktopWindowFromHWND(IN TTInstance* lpTTInstance,
         return -1;
     }
 
-    src_wnd.frameBuffer = &buf[0];
-    src_wnd.nFrameBufferSize = int(buf.size());
+    src_wnd.frameBuffer = buf.data();
+    src_wnd.nFrameBufferSize = static_cast<int>(buf.size());
     src_wnd.nWidth = bmpinfo.bmiHeader.biWidth;
     src_wnd.nHeight = bmpinfo.bmiHeader.biHeight;
     src_wnd.nProtocol = nDesktopProtocol;
@@ -2910,12 +2921,12 @@ TEAMTALKDLL_API TTBOOL TT_PaintDesktopWindowEx(IN TTInstance* lpTTInstance,
     bmh.biClrImportant = 0;
     bmi.bmiHeader = bmh;
 
-    BITMAPINFO* pBMI = reinterpret_cast<BITMAPINFO*>(&bmi);
+    auto* pBMI = reinterpret_cast<BITMAPINFO*>(&bmi);
 
-    BOOL b;
+    BOOL b = FALSE;
     if(viewer->GetRGBMode() == BMP_RGB8_PALETTE)
     {
-        RGBQUAD* rgb = reinterpret_cast<RGBQUAD*>(BMPPalette::Instance()->m_rgb8_palette[0].data());
+        auto* rgb = reinterpret_cast<RGBQUAD*>(BMPPalette::Instance()->m_rgb8_palette[0].data());
         memcpy(pBMI->bmiColors, rgb, sizeof(BMPPalette::Instance()->m_rgb8_palette));
     }
     b = StretchDIBits(hDC, XDest, YDest, nDestWidth, nDestHeight, XSrc, YSrc, 
@@ -3317,7 +3328,7 @@ TEAMTALKDLL_API TTBOOL TT_HotKey_Register(IN TTInstance* lpTTInstance,
     hotkey.listener = inst->eventhandler.get();
 
     if(!HOTKEY->HotKeyExists(inst->eventhandler.get(), nHotKeyID))
-        HOTKEY_USAGE(1);
+        HotkeyUsage(1);
     HOTKEY->RegisterHotKey(hotkey);
     return TRUE;
 }
@@ -3332,7 +3343,7 @@ TEAMTALKDLL_API TTBOOL TT_HotKey_Unregister(IN TTInstance* lpTTInstance,
     if(HOTKEY->HotKeyExists(inst->eventhandler.get(), nHotKeyID))
     {
         HOTKEY->UnregisterHotKey(inst->eventhandler.get(), nHotKeyID);
-        HOTKEY_USAGE(-1);
+        HotkeyUsage(-1);
     }
     return TRUE;
 }
@@ -3353,7 +3364,7 @@ TEAMTALKDLL_API TTBOOL TT_HotKey_InstallTestHook(IN TTInstance* lpTTInstance,
     if(!inst)
         return FALSE;
 
-    HOTKEY_USAGE(1);
+    HotkeyUsage(1);
 
     inst->eventhandler->SetKeyHWND(hWnd, uMsg);
     HOTKEY->AddKeyTester(inst->eventhandler.get());
@@ -3366,14 +3377,14 @@ TEAMTALKDLL_API TTBOOL TT_HotKey_RemoveTestHook(IN TTInstance* lpTTInstance)
     if(!inst)
         return FALSE;
 
-    HOTKEY_USAGE(-1);
+    HotkeyUsage(-1);
 
-    inst->eventhandler->SetKeyHWND(NULL, 0);
+    inst->eventhandler->SetKeyHWND(nullptr, 0);
     HOTKEY->RemoveKeyTester(inst->eventhandler.get());
     return TRUE;
 }
 
-TEAMTALKDLL_API TTBOOL TT_HotKey_GetKeyString(IN TTInstance* lpTTInstance,
+TEAMTALKDLL_API TTBOOL TT_HotKey_GetKeyString(IN TTInstance*  /*lpTTInstance*/,
                                               IN INT32 nVKCode,
                                               OUT TTCHAR szKeyName[TT_STRLEN])
 {
@@ -3382,7 +3393,7 @@ TEAMTALKDLL_API TTBOOL TT_HotKey_GetKeyString(IN TTInstance* lpTTInstance,
 #endif
 
     UINT32 scancode = MapVirtualKey(nVKCode, MAPVK_VK_TO_VSC);
-    return ::GetKeyNameText( scancode << 16 , szKeyName, TT_STRLEN)>0;
+    return static_cast<TTBOOL>(::GetKeyNameText( scancode << 16 , szKeyName, TT_STRLEN)>0);
 }
 
 #endif /* WIN32 hotkeys */
@@ -3678,12 +3689,10 @@ TEAMTALKDLL_API TTBOOL TT_GetMessage(IN TTInstance* lpTTInstance,
     {
         if((pnWaitMs != nullptr) && *pnWaitMs != -1)
         {
-            ACE_Time_Value tv = ToTimeValue(*pnWaitMs);
-            tv += ToAceTimeValue(std::chrono::system_clock::now());
-            return inst->eventhandler->GetMessage(*pMsg, &tv);
+            return inst->eventhandler->GetMessage(*pMsg, std::chrono::milliseconds(*pnWaitMs));
         }
 
-        return inst->eventhandler->GetMessage(*pMsg, nullptr);
+        return inst->eventhandler->GetMessage(*pMsg, std::chrono::milliseconds::max());
     }
     return FALSE;
 }
@@ -3966,21 +3975,21 @@ TEAMTALKDLL_API INT32 TT_DesktopInput_Execute(IN const DesktopInput* lpDesktopIn
             switch(lpDesktopInputs[i].uKeyCode)
             {
             case TT_DESKTOPINPUT_KEYCODE_LMOUSEBTN :
-                if(lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_DOWN)
+                if((lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_DOWN) != 0u)
                     input.mi.dwFlags |= MOUSEEVENTF_LEFTDOWN;
-                if(lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_UP)
+                if((lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_UP) != 0u)
                     input.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
                 break;
             case TT_DESKTOPINPUT_KEYCODE_MMOUSEBTN :
-                if(lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_DOWN)
+                if((lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_DOWN) != 0u)
                     input.mi.dwFlags |= MOUSEEVENTF_MIDDLEDOWN;
-                if(lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_UP)
+                if((lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_UP) != 0u)
                     input.mi.dwFlags |= MOUSEEVENTF_MIDDLEUP;
                 break;
             case TT_DESKTOPINPUT_KEYCODE_RMOUSEBTN :
-                if(lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_DOWN)
+                if((lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_DOWN) != 0u)
                     input.mi.dwFlags |= MOUSEEVENTF_RIGHTDOWN;
-                if(lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_UP)
+                if((lpDesktopInputs[i].uKeyState & DESKTOPKEYSTATE_UP) != 0u)
                     input.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
                 break;
             default : break;
@@ -3996,7 +4005,7 @@ TEAMTALKDLL_API INT32 TT_DesktopInput_Execute(IN const DesktopInput* lpDesktopIn
             //input.ki.wVk = lpDesktopInputs[i].uKeyCode;
             input.ki.wScan = lpDesktopInputs[i].uKeyCode;
             input.ki.dwFlags = KEYEVENTF_SCANCODE;
-            if (lpDesktopInputs[i].uKeyCode & 0x100)
+            if ((lpDesktopInputs[i].uKeyCode & 0x100) != 0u)
                 input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
 
             if(lpDesktopInputs[i].uKeyState == DESKTOPKEYSTATE_UP)
@@ -4005,8 +4014,8 @@ TEAMTALKDLL_API INT32 TT_DesktopInput_Execute(IN const DesktopInput* lpDesktopIn
             inputs.push_back(input);
         }
     }
-    if(inputs.size())
-        return SendInput(UINT(inputs.size()), &inputs[0], sizeof(inputs[0])) != 0;
+    if (!inputs.empty())
+        return static_cast<INT32>(SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(inputs[0])) != 0);
     return 0;
 
 #elif defined(__APPLE__) && !TARGET_OS_IPHONE
@@ -4081,7 +4090,7 @@ TEAMTALKDLL_API INT32 TT_Mixer_GetMixerCount(void)
 
 TEAMTALKDLL_API TTBOOL TT_Mixer_GetMixerName(IN INT32 nMixerIndex, OUT TTCHAR szMixerName[TT_STRLEN])
 {
-    if(szMixerName)
+    if(szMixerName != nullptr)
     {
         MixerGetName(nMixerIndex, szMixerName);
         return TRUE;
@@ -4092,13 +4101,13 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_GetMixerName(IN INT32 nMixerIndex, OUT TTCHAR sz
 TEAMTALKDLL_API TTBOOL TT_Mixer_GetWaveInName(IN INT32 nWaveDeviceID,
                                               OUT TTCHAR szMixerName[TT_STRLEN])
 {
-    return MixerGetWaveInName(nWaveDeviceID, szMixerName);
+    return static_cast<TTBOOL>(MixerGetWaveInName(nWaveDeviceID, szMixerName));
 }
 
 TEAMTALKDLL_API TTBOOL TT_Mixer_GetWaveOutName(IN INT32 nWaveDeviceID,
                                                OUT TTCHAR szMixerName[TT_STRLEN])
 {
-    return MixerGetWaveOutName(nWaveDeviceID, szMixerName);
+    return static_cast<TTBOOL>(MixerGetWaveOutName(nWaveDeviceID, szMixerName));
 }
 
 TEAMTALKDLL_API TTBOOL TT_Mixer_SetWaveOutMute(IN INT32 nWaveDeviceID, IN MixerControl nControl, TTBOOL bMute)
@@ -4109,13 +4118,13 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_SetWaveOutMute(IN INT32 nWaveDeviceID, IN MixerC
     switch(nControl)
     {
     case WAVEOUT_MASTER :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MASTER | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_MUTE, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MASTER | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_MUTE, val));
         break;
     case WAVEOUT_WAVE :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_WAVE | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_MUTE, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_WAVE | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_MUTE, val));
         break;
     case WAVEOUT_MICROPHONE :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MICROPHONE | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_MUTE, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MICROPHONE | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_MUTE, val));
         break;
     }
     return result;
@@ -4128,16 +4137,16 @@ TEAMTALKDLL_API INT32 TT_Mixer_GetWaveOutMute(IN INT32 nWaveDeviceID, IN MixerCo
     switch(nControl)
     {
     case WAVEOUT_MASTER :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MASTER | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_MUTE, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MASTER | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_MUTE, val));
         break;
     case WAVEOUT_WAVE :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_WAVE | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_MUTE, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_WAVE | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_MUTE, val));
         break;
     case WAVEOUT_MICROPHONE :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MICROPHONE | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_MUTE, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MICROPHONE | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_MUTE, val));
         break;
     }
-    if(!result)
+    if(result == 0)
         return -1;
 
     return val.value;
@@ -4151,13 +4160,13 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_SetWaveOutVolume(IN INT32 nWaveDeviceID, IN Mixe
     switch(nControl)
     {
     case WAVEOUT_MASTER :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MASTER | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MASTER | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_VOLUME, val));
         break;
     case WAVEOUT_WAVE :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_WAVE | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_WAVE | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_VOLUME, val));
         break;
     case WAVEOUT_MICROPHONE :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MICROPHONE | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MICROPHONE | MIXER_WAVEOUT_SET | MIXER_WAVEOUT_VOLUME, val));
         break;
     }
     return result;
@@ -4170,16 +4179,16 @@ TEAMTALKDLL_API INT32 TT_Mixer_GetWaveOutVolume(IN INT32 nWaveDeviceID, IN Mixer
     switch(nControl)
     {
     case WAVEOUT_MASTER :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MASTER | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MASTER | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_VOLUME, val));
         break;
     case WAVEOUT_WAVE :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_WAVE | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_WAVE | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_VOLUME, val));
         break;
     case WAVEOUT_MICROPHONE :
-        result = MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MICROPHONE | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveOut(nWaveDeviceID, MIXER_WAVEOUT_MICROPHONE | MIXER_WAVEOUT_GET | MIXER_WAVEOUT_VOLUME, val));
         break;
     }
-    if(!result)
+    if(result == 0)
         return -1;
     return val.value;
 }
@@ -4192,13 +4201,13 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_SetWaveInSelected(IN INT32 nWaveDeviceID, IN Mix
     switch(nControl)
     {
     case WAVEIN_WAVEOUT :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_WAVEOUT | MIXER_WAVEIN_SET | MIXER_WAVEIN_SELECTED, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_WAVEOUT | MIXER_WAVEIN_SET | MIXER_WAVEIN_SELECTED, val));
         break;
     case WAVEIN_LINEIN :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_LINEIN | MIXER_WAVEIN_SET | MIXER_WAVEIN_SELECTED, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_LINEIN | MIXER_WAVEIN_SET | MIXER_WAVEIN_SELECTED, val));
         break;
     case WAVEIN_MICROPHONE :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_SET | MIXER_WAVEIN_SELECTED, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_SET | MIXER_WAVEIN_SELECTED, val));
         break;
     }
     return result;
@@ -4211,16 +4220,16 @@ TEAMTALKDLL_API INT32 TT_Mixer_GetWaveInSelected(IN INT32 nWaveDeviceID, IN Mixe
     switch(nControl)
     {
     case WAVEIN_WAVEOUT :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_WAVEOUT | MIXER_WAVEIN_GET | MIXER_WAVEIN_SELECTED, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_WAVEOUT | MIXER_WAVEIN_GET | MIXER_WAVEIN_SELECTED, val));
         break;
     case WAVEIN_LINEIN :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_LINEIN | MIXER_WAVEIN_GET | MIXER_WAVEIN_SELECTED, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_LINEIN | MIXER_WAVEIN_GET | MIXER_WAVEIN_SELECTED, val));
         break;
     case WAVEIN_MICROPHONE :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_GET | MIXER_WAVEIN_SELECTED, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_GET | MIXER_WAVEIN_SELECTED, val));
         break;
     }
-    if(!result)
+    if(result == 0)
         return -1;
     return val.value;
 }
@@ -4233,13 +4242,13 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_SetWaveInVolume(IN INT32 nWaveDeviceID, IN Mixer
     switch(nControl)
     {
     case WAVEIN_WAVEOUT :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_WAVEOUT | MIXER_WAVEIN_SET | MIXER_WAVEIN_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_WAVEOUT | MIXER_WAVEIN_SET | MIXER_WAVEIN_VOLUME, val));
         break;
     case WAVEIN_LINEIN :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_LINEIN | MIXER_WAVEIN_SET | MIXER_WAVEIN_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_LINEIN | MIXER_WAVEIN_SET | MIXER_WAVEIN_VOLUME, val));
         break;
     case WAVEIN_MICROPHONE :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_SET | MIXER_WAVEIN_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_SET | MIXER_WAVEIN_VOLUME, val));
         break;
     }
     return result;
@@ -4252,16 +4261,16 @@ TEAMTALKDLL_API INT32 TT_Mixer_GetWaveInVolume(IN INT32 nWaveDeviceID, IN MixerC
     switch(nControl)
     {
     case WAVEIN_WAVEOUT :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_WAVEOUT | MIXER_WAVEIN_GET | MIXER_WAVEIN_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_WAVEOUT | MIXER_WAVEIN_GET | MIXER_WAVEIN_VOLUME, val));
         break;
     case WAVEIN_LINEIN :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_LINEIN | MIXER_WAVEIN_GET | MIXER_WAVEIN_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_LINEIN | MIXER_WAVEIN_GET | MIXER_WAVEIN_VOLUME, val));
         break;
     case WAVEIN_MICROPHONE :
-        result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_GET | MIXER_WAVEIN_VOLUME, val);
+        result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_GET | MIXER_WAVEIN_VOLUME, val));
         break;
     }
-    if(!result)
+    if(result == 0)
         return -1;
     return val.value;
 }
@@ -4271,7 +4280,7 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_SetWaveInBoost(IN INT32 nWaveDeviceID, IN TTBOOL
     BOOL result = FALSE;
     InOutValue val = {};
     val.value = bEnable;
-    result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_SET | MIXER_WAVEIN_BOOST, val);
+    result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_SET | MIXER_WAVEIN_BOOST, val));
     return result;
 }
 
@@ -4279,8 +4288,8 @@ TEAMTALKDLL_API INT32 TT_Mixer_GetWaveInBoost(IN INT32 nWaveDeviceID)
 {
     BOOL result = FALSE;
     InOutValue val = {};
-    result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_GET | MIXER_WAVEIN_BOOST, val);
-    if(!result)
+    result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_GET | MIXER_WAVEIN_BOOST, val));
+    if(result == 0)
         return -1;
     return val.value;
 }
@@ -4290,7 +4299,7 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_SetWaveInMute(IN INT32 nWaveDeviceID, IN TTBOOL 
     BOOL result = FALSE;
     InOutValue val = {};
     val.value = bEnable;
-    result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_SET | MIXER_WAVEIN_MUTE, val);
+    result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_SET | MIXER_WAVEIN_MUTE, val));
     return result;
 }
 
@@ -4298,8 +4307,8 @@ TEAMTALKDLL_API INT32 TT_Mixer_GetWaveInMute(IN INT32 nWaveDeviceID)
 {
     BOOL result = FALSE;
     InOutValue val = {};
-    result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_GET | MIXER_WAVEIN_MUTE, val);
-    if(!result)
+    result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_MICROPHONE | MIXER_WAVEIN_GET | MIXER_WAVEIN_MUTE, val));
+    if(result == 0)
         return -1;
     return val.value;
 }
@@ -4308,8 +4317,8 @@ TEAMTALKDLL_API INT32 TT_Mixer_GetWaveInControlCount(IN INT32 nWaveDeviceID)
 {
     BOOL result = FALSE;
     InOutValue val = {};
-    result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_GETCOUNT, val);
-    if(!result)
+    result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_GETCOUNT, val));
+    if(result == 0)
         return -1;
     return val.value;
 }
@@ -4319,7 +4328,7 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_GetWaveInControlName(IN INT32 nWaveDeviceID, IN 
     BOOL result = FALSE;
     InOutValue val = {};
     val.value = nControlIndex;
-    result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_BYINDEX | MIXER_WAVEIN_GET | MIXER_WAVEIN_NAME, val);
+    result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_BYINDEX | MIXER_WAVEIN_GET | MIXER_WAVEIN_NAME, val));
     tstrsncpy(szDeviceName, val.name.data(), TT_STRLEN);
     return result;
 }
@@ -4329,7 +4338,7 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_SetWaveInControlSelected(IN INT32 nWaveDeviceID,
     BOOL result = FALSE;
     InOutValue val = {};
     val.value = nControlIndex;
-    result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_BYINDEX | MIXER_WAVEIN_SET | MIXER_WAVEIN_SELECTED, val);
+    result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_BYINDEX | MIXER_WAVEIN_SET | MIXER_WAVEIN_SELECTED, val));
     return result;
 }
 
@@ -4338,25 +4347,25 @@ TEAMTALKDLL_API TTBOOL TT_Mixer_GetWaveInControlSelected(IN INT32 nWaveDeviceID,
     BOOL result = FALSE;
     InOutValue val = {};
     val.value = nControlIndex;
-    result = MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_BYINDEX | MIXER_WAVEIN_GET | MIXER_WAVEIN_SELECTED, val);
-    if(!result)
+    result = static_cast<BOOL>(MixerWaveIn(nWaveDeviceID, MIXER_WAVEIN_BYINDEX | MIXER_WAVEIN_GET | MIXER_WAVEIN_SELECTED, val));
+    if(result == 0)
         return -1;
     return val.value;
 }
 
 TEAMTALKDLL_API TTBOOL TT_Firewall_IsEnabled(void)
 {
-    return WinFirewall(false).IsFirewallOn();
+    return static_cast<TTBOOL>(WinFirewall(false).IsFirewallOn());
 }
 
 TEAMTALKDLL_API TTBOOL TT_Firewall_Enable(IN TTBOOL bEnable)
 {
-    return WinFirewall(WinFirewall::HasUAE()).EnableFirewall(bEnable);
+    return static_cast<TTBOOL>(WinFirewall(WinFirewall::HasUAE()).EnableFirewall(bEnable != 0));
 }
 
 TEAMTALKDLL_API TTBOOL TT_Firewall_AppExceptionExists(IN const TTCHAR* szExecutable)
 {
-    return WinFirewall(false).IsApplicationFirewalled(szExecutable);
+    return static_cast<TTBOOL>(WinFirewall(false).IsApplicationFirewalled(szExecutable));
 }
 
 TEAMTALKDLL_API TTBOOL TT_Firewall_AddAppException(IN const TTCHAR* szName, 
@@ -4364,15 +4373,15 @@ TEAMTALKDLL_API TTBOOL TT_Firewall_AddAppException(IN const TTCHAR* szName,
 {
     if(WinFirewall(WinFirewall::HasUAE()).AddException(szExecutable,
                                                        szName))
-        return WinFirewall(false).IsApplicationFirewalled(szExecutable);
+        return static_cast<TTBOOL>(WinFirewall(false).IsApplicationFirewalled(szExecutable));
     return FALSE;
 }
 
 TEAMTALKDLL_API TTBOOL TT_Firewall_RemoveAppException(IN const TTCHAR* szExecutable)
 {
     if(WinFirewall(false).IsApplicationFirewalled(szExecutable))
-        return WinFirewall(WinFirewall::HasUAE()).RemoveException(szExecutable);
-    return false;
+        return static_cast<TTBOOL>(WinFirewall(WinFirewall::HasUAE()).RemoveException(szExecutable));
+    return 0;
 }
 
 #endif /* WIN32 */

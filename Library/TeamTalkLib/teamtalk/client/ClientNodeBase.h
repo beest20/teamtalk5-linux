@@ -28,7 +28,6 @@
 #include "avstream/SoundSystem.h"
 #include "codec/MediaUtil.h"
 #include "myace/TimerHandler.h"
-#include "mystd/MyStd.h"
 #include "teamtalk/Common.h"
 #include "teamtalk/PacketLayout.h"
 #include "teamtalk/TTAssert.h"
@@ -191,7 +190,7 @@ namespace teamtalk {
         virtual int GetChannelID() = 0;
 
         // Queue packet for transmission
-        virtual bool QueuePacket(FieldPacket* packet) = 0;
+        virtual bool QueuePacket(packet_ptr_t packet) = 0;
         // Get logger for writing audio streams to disk (wav, ogg, etc)
         virtual class VoiceLogger& GetVoiceLogger() = 0;
 

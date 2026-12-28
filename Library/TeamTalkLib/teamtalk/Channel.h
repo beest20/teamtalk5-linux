@@ -25,17 +25,21 @@
 #define CHANNEL_H
 
 #include "Common.h"
-#include "PacketLayout.h"
 #include "TTAssert.h"
 #include "TeamTalkDefs.h"
 #include "mystd/MyStd.h"
 
+#if defined(ENABLE_ENCRYPTION)
+#include "PacketLayout.h"
 #include <array>
+#endif
+
 #include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <set>
+#include <utility>
 #include <vector>
 
 constexpr auto CHANNEL_SEPARATOR = TTEXT("/");
@@ -52,11 +56,11 @@ namespace teamtalk {
         using users_t = std::vector< user_t >;
 
     private:
-        Channel(channel_t parent, int channelid, ChannelTypes chantype, const tstring& name)
+        Channel(channel_t parent, int channelid, ChannelTypes chantype, tstring name)
             : m_channelid(channelid)
             , m_chantype(chantype)
             , m_parent(parent)
-            , m_name(name)
+            , m_name(std::move(name))
         {
             // ensure we can use std::map<>.at()
             m_transmitusers[STREAMTYPE_VOICE] = std::set<int>();

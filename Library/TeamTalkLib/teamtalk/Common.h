@@ -28,10 +28,8 @@
 #include "codec/MediaUtil.h"
 #include "mystd/MyStd.h"
 #if defined(ENABLE_WEBRTC)
-#include "avstream/WebRTCPreprocess.h"
+#include "avstream/WebRTCPreprocess.h" // NOLINT(misc-include-cleaner)
 #endif
-
-#include <ace/OS.h>
 
 #include <chrono>
 #include <cstdint>
@@ -145,7 +143,7 @@ namespace teamtalk {
         TTUserMsg       = 1,
         TTChannelMsg    = 2,
         TTBroadcastMsg  = 3,
-        TTCustomMsg     = 4
+        TTCustomMsg     = 4,
     };
 
     //text messages for server and client
@@ -215,7 +213,7 @@ namespace teamtalk {
                             USERRIGHT_TEXTMESSAGE_CHANNEL,
 
         USERRIGHT_ALL                       =  0x00FFFFFF ^ (USERRIGHT_LOCKED_NICKNAME | USERRIGHT_LOCKED_STATUS),
-        USERRIGHT_KNOWN_MASK                = ~0xFF000000
+        USERRIGHT_KNOWN_MASK                = ~0xFF000000,
     };
 
     using UserRights = uint32_t;
@@ -520,13 +518,13 @@ namespace teamtalk {
         BMP_RGB8_PALETTE    = 1,
         BMP_RGB16_555       = 2,
         BMP_RGB24           = 3,
-        BMP_RGB32           = 4
+        BMP_RGB32           = 4,
     };
 
     enum DesktopProtocol
     {
         DESKTOPPROTOCOL_NONE    = 0,
-        DESKTOPPROTOCOL_ZLIB_1  = 1
+        DESKTOPPROTOCOL_ZLIB_1  = 1,
     };
 
     struct DesktopWindow
@@ -652,7 +650,7 @@ namespace teamtalk {
         MFS_FINISHED    = 3,
         MFS_ABORTED     = 4,
         MFS_PAUSED      = 5,
-        MFS_PLAYING     = 6
+        MFS_PLAYING     = 6,
     };
 
     /* Remember to updated DLL header file when modifying this.

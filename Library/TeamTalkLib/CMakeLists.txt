@@ -42,7 +42,7 @@ endif()
 if (${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
 
   if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-    set (CMAKE_OSX_DEPLOYMENT_TARGET 10.15)
+    set (CMAKE_OSX_DEPLOYMENT_TARGET 13.3)
     message(WARNING "No deployment target specified. Defaulting to ${CMAKE_OSX_DEPLOYMENT_TARGET}")
   endif()
 
@@ -144,6 +144,8 @@ if (${CMAKE_SYSTEM_NAME} MATCHES "Darwin" OR
 elseif (${CMAKE_SYSTEM_NAME} MATCHES "Android")
   option (FEATURE_OPENSLES "Build using OpenSL ES as sound system" ON)
   add_feature_info (FEATURE_OPENSLES FEATURE_OPENSLES "OpenSL ES as sound system")
+  option (FEATURE_ANDROID_VIDEO "Build TeamTalk DLL with Android NDK Camera2 support (video capture)" ON)
+  add_feature_info (FEATURE_ANDROID_VIDEO FEATURE_ANDROID_VIDEO "Android NDK Camera2 for video capture")
 elseif (${CMAKE_SYSTEM_NAME} MATCHES "iOS")
   option (FEATURE_AUDIOUNIT "Build using AudioUnit as sound system" ON)
   add_feature_info (FEATURE_AUDIOUNIT FEATURE_AUDIOUNIT "AudioUnit as sound system")

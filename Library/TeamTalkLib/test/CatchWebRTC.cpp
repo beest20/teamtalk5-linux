@@ -33,8 +33,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <iostream>
 #include <vector>
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,non-pod-global-static,readability-function-cognitive-complexity)
 
 constexpr int TEST_TONE_FREQUENCY_HZ = 500;
 
@@ -50,7 +51,7 @@ TEST_CASE("webrtc-audiobuf") {
     constexpr int OUTPUT_SAMPLE_COUNT = TEST_DURATION_SECONDS * OUTPUT_SAMPLE_RATE_HZ;
     std::vector<short> in_buff(INPUT_SAMPLE_COUNT * INPUT_CHANNEL_COUNT);
     std::vector<short> out_buff(OUTPUT_SAMPLE_COUNT * OUTPUT_CHANNEL_COUNT);
-    media::AudioFrame in_af(media::AudioFormat(INPUT_SAMPLE_RATE_HZ, INPUT_CHANNEL_COUNT), &in_buff[0], INPUT_SAMPLE_COUNT);
+    media::AudioFrame in_af(media::AudioFormat(INPUT_SAMPLE_RATE_HZ, INPUT_CHANNEL_COUNT), in_buff.data(), INPUT_SAMPLE_COUNT);
 
     WavePCMFile inwavfile;
     WavePCMFile outwavfile;
@@ -275,3 +276,5 @@ TEST_CASE("webrtc-double-gain")
         REQUIRE(apmfile_gain2.AppendSamples(apm_buff.data(), out_cfg.num_frames()));
     }
 }
+
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,non-pod-global-static,readability-function-cognitive-complexity)

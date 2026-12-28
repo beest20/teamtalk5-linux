@@ -24,7 +24,6 @@
 #if !defined(PACKETLAYOUT_H)
 #define PACKETLAYOUT_H
 
-#include "mystd/MyStd.h"
 
 #if defined(WIN32)
 #include <ace/OS_NS_sys_uio.h> // iovec
@@ -519,7 +518,7 @@ constexpr uint8_t* FINDFIELD_TYPE(uint8_t* buf, FIELDTYPE fieldtype, T2 buf_size
     enum PacketHdrType
     {
         PACKETHDR_CHANNEL_ONLY = 1, //TT_CHANNEL_HEADER_SIZE
-        PACKETHDR_DEST_USER    = 2  //TT_USER_HEADER_SIZE
+        PACKETHDR_DEST_USER    = 2,  //TT_USER_HEADER_SIZE
     };
 
 //The minimum size of a packet
@@ -564,13 +563,18 @@ constexpr auto MAX_ENC_FRAMESIZE = 0xFFF /* 12 bits */;
 #ifdef ENABLE_ENCRYPTION
         const std::set<uint8_t>& GetCryptSections() const { return m_crypt_sections; }
 #endif
+        std::size_t Capacity() const { return GetPacketSize(); }
+        std::size_t Length() const { return GetPacketSize(); }
 
     protected:
+        uint8_t* AllocData(std::size_t size, const uint8_t* data = nullptr);
+        iovec AllocIOVec(std::size_t size, const void* data = nullptr);
+
         enum : uint8_t
         {
             /* FIELDTYPE must NOT conflict with sub-classed packet */
             /* New fields here to be compatible */
-            FIELDTYPE_LAST = 0
+            FIELDTYPE_LAST = 0,
             //WARNING: If new fields are added ensure Crypt*Packet are 
             //updated with these new fields. BuildAudioPackets() and
             //ReassembleAudioPacket() also need to support these new fields
@@ -580,7 +584,7 @@ constexpr auto MAX_ENC_FRAMESIZE = 0xFFF /* 12 bits */;
         uint8_t* FindFieldNonConst(uint8_t fieldtype) const;
         const uint8_t* FindField(uint8_t fieldtype) const;
         std::vector<iovec> m_iovec;
-        bool m_cleanup = false;
+        std::vector<std::vector<uint8_t>> m_data;
 #ifdef ENABLE_ENCRYPTION
         //Holds which part of 'm_iovec' should be encrypted by 'CryptPacket'
         std::set<uint8_t> m_crypt_sections;
@@ -695,7 +699,7 @@ constexpr auto MAX_ENC_FRAMESIZE = 0xFFF /* 12 bits */;
 
         AudioPacket(const char* packet, uint16_t packet_size);
 
-        AudioPacket(const FieldPacket& packet);
+        explicit AudioPacket(const FieldPacket& packet);
         AudioPacket(const AudioPacket& packet);
 
         enum : uint8_t
@@ -744,7 +748,7 @@ constexpr auto MAX_ENC_FRAMESIZE = 0xFFF /* 12 bits */;
                    const uint16_t* fragmentno, const uint16_t* fragmentcnt);
     public:
         VideoPacket(const VideoPacket& p); //copy constructor
-        VideoPacket(const FieldPacket& p);
+        explicit VideoPacket(const FieldPacket& p);
         VideoPacket(const char* packet, uint16_t packet_size);
         VideoPacket(uint8_t kind, const FieldPacket& crypt_pkt,
                     iovec& decrypt_fields)
@@ -904,7 +908,7 @@ constexpr auto MAX_ENC_FRAMESIZE = 0xFFF /* 12 bits */;
             //[[blockno(uint12_t), ..., 0xFFF], ...]
             FIELDTYPE_BLOCK_DUP,
             //[[blockno(uint12_t), startno(uint12_t), endno(uint12_t)], ...]
-            FIELDTYPE_BLOCK_DUP_RANGE
+            FIELDTYPE_BLOCK_DUP_RANGE,
         };
     };
 
@@ -922,20 +926,20 @@ constexpr auto MAX_ENC_FRAMESIZE = 0xFFF /* 12 bits */;
     {
         //FIELDTYPE_BLOCKNUMS_AND_SIZES & FIELDTYPE_BLOCKS_DATA
         //FIELDTYPE_BLOCKNUMS_FRAGNO_AND_SIZES & FIELDTYPE_BLOCKS_FRAG_DATA
-        return (blocks_cnt? (FIELDVALUE_PREFIX + blocks_cnt * 3) + FIELDVALUE_PREFIX : 0) + (frags_cnt? (FIELDVALUE_PREFIX + frags_cnt * 4) + FIELDVALUE_PREFIX : 0);
+        return (blocks_cnt? (FIELDVALUE_PREFIX + (blocks_cnt * 3)) + FIELDVALUE_PREFIX : 0) + (frags_cnt? (FIELDVALUE_PREFIX + (frags_cnt * 4)) + FIELDVALUE_PREFIX : 0);
     }
 
     template<typename T1, typename T2>
     constexpr auto DESKTOPPACKET_BLOCKUSAGE(T1 dup_blocks_cnt, T2  total_blocks)
     {
         //FIELDTYPE_BLOCK_DUP
-        return (dup_blocks_cnt? (FIELDVALUE_PREFIX + ((((dup_blocks_cnt * 2 + total_blocks) * 12) % 8) ? (((dup_blocks_cnt * 2 + total_blocks) * 12) / 8 + 1) : (((dup_blocks_cnt * 2 + total_blocks) * 12) / 8))) : 0);
+        return (dup_blocks_cnt? (FIELDVALUE_PREFIX + (((((dup_blocks_cnt * 2) + total_blocks) * 12) % 8) ? (((((dup_blocks_cnt * 2) + total_blocks) * 12) / 8) + 1) : ((((dup_blocks_cnt * 2) + total_blocks) * 12) / 8))) : 0);
     }
 
     template<typename T>
     constexpr auto DESKTOPPACKET_BLOCKRANGEUSAGE(T block_range_cnt) {
         //FIELDTYPE_BLOCK_DUP_RANGE
-        return (block_range_cnt? (FIELDVALUE_PREFIX + (((block_range_cnt * 3 * 12) % 8)? ((block_range_cnt * 3 * 12) / 8 + 1) :     (block_range_cnt * 3 * 12) / 8)) : 0);
+        return (block_range_cnt? (FIELDVALUE_PREFIX + (((block_range_cnt * 3 * 12) % 8)? (((block_range_cnt * 3 * 12) / 8) + 1) :     (block_range_cnt * 3 * 12) / 8)) : 0);
     }
 
     

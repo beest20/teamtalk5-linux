@@ -129,7 +129,7 @@ std::regex BuildRegex(const std::string& regexstr);
 
 uint32_t GETTIMESTAMP();
 
-void DUP_TIMESTAMP_DELAY(uint32_t tm);
+void DuplicateTimestampDelay(uint32_t tm);
 
 //tchar versions of tstrncpy, tsnprintf and tstrsncpy
 inline tchar* tstrncpy(tchar* dest, const tchar* src, size_t n)
@@ -152,7 +152,7 @@ inline int tvsnprintf(tchar* buf, size_t n, const tchar* fmt, va_list args)
 
 inline int tsnprintf(tchar* buf, size_t n, const tchar* fmt, ...) // NOLINT(cert-dcl50-cpp)
 {
-    va_list args;
+    va_list args = {};
     va_start(args, fmt);
     int const ret = tvsnprintf(buf, n, fmt, args);
     va_end(args);

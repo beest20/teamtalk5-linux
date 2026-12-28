@@ -28,7 +28,6 @@
 #include "teamtalk/Common.h"
 
 #include <cstdint>
-#include <ctime>
 #include <map>
 #include <string>
 #include <vector>
@@ -47,7 +46,7 @@ namespace teamtalk {
     class ServerXML : public teamtalk::XMLDocument
     {
     public:
-        ServerXML(const std::string& rootname);
+        explicit ServerXML(const std::string& rootname);
         bool SaveFile() override;
 
         tinyxml2::XMLElement* GetRootElement() override;

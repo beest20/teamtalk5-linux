@@ -27,10 +27,10 @@
 #include "MediaUtil.h"
 #include "mystd/MyStd.h"
 
-#include <cstdint>
 #include <memory>
 
 #if defined(WIN32)
+#include <Windows.h>
 #include <Mmreg.h>
 #else
 struct WAVEFORMATEX

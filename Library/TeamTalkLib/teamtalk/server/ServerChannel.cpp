@@ -24,15 +24,14 @@
 #include "ServerChannel.h"
 
 #include "ServerUser.h"
-#include "myace/MyACE.h"
 #include "teamtalk/Common.h"
 #include "teamtalk/TTAssert.h"
 
 #include <algorithm>
 
 #if defined(ENABLE_ENCRYPTION)
-#include <openssl/rand.h>
 #include <chrono>
+#include <openssl/rand.h>
 #endif
 
 using namespace teamtalk;

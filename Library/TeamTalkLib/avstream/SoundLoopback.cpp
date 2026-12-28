@@ -42,9 +42,9 @@ static constexpr auto CALLBACK_FRAMESIZE(int samplerate) { return static_cast<in
 
 SoundLoopback::SoundLoopback()
     : m_active(false)
+    , m_soundsystem(soundsystem::GetInstance())
+    , m_soundgrpid(m_soundsystem->OpenSoundGroup())
 {
-    m_soundsystem = soundsystem::GetInstance();
-    m_soundgrpid = m_soundsystem->OpenSoundGroup();
 }
 
 SoundLoopback::~SoundLoopback()
@@ -264,7 +264,7 @@ bool SoundLoopback::StopTest()
 #endif
 
 #if defined(ENABLE_WEBRTC)
-    m_apm.release();
+    m_apm = nullptr;
 #endif
     m_preprocess_buffer_left.clear();
     m_preprocess_buffer_right.clear();
